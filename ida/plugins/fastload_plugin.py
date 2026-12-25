@@ -222,6 +222,11 @@ class Results:
         for c in self.tails.get(root, []) if f else []:
             ida_funcs.append_func_tail(f, self.base + self.start[c], self.base + self.end[c])
 
+    def remove_tails(self, root):
+        f = ida_funcs.get_func(self.base + root)
+        for c in self.tails.get(root, []) if f else []:
+            ida_funcs.remove_func_tail(f, self.base + self.start[c])
+
     def stub_callee(self, op):
         if op.type in (ida_ua.o_near, ida_ua.o_far):
             t = self.chunk(op.addr - self.base)
@@ -403,10 +408,13 @@ class Results:
             if not self.node.altval(self.start[i], READY):
                 if is_main:
                     self.stub(i)
+                    self.remove_tails(self.start[i])  # with them, IDA takes up to ten times longer
                     self.renew_frame(self.start[i])
                 for ea in range(s, e, SLICE):
                     self.analyse(ea, min(ea + SLICE, e))
                     yield
+                if is_main:
+                    self.add_tails(self.start[i])
             if is_main:
                 self.complete(i)
                 self.pointers_to(self.start[i])
