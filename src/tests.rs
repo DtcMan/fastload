@@ -15,6 +15,7 @@ fn switch_cases_belong_to_a_function_without_exception_entry() {
     }
     let img = Image {
         data: &d,
+        bits: 64,
         base: 0x1_4000_0000,
         size: 0x100,
         entry: 0,
@@ -38,6 +39,7 @@ fn finds_unreferenced_code_behind_padding() {
     let sec = |va, exec| Section { va, vsize: 0x100, raw: va, rsize: 0x100, exec };
     let img = Image {
         data: &d,
+        bits: 64,
         base: 0x1_4000_0000,
         size: 0x200,
         entry: 0,
@@ -79,6 +81,7 @@ fn bound_check_in_the_block_that_jumps_here() {
     let sec = |va, exec| Section { va, vsize: 0x100, raw: va, rsize: 0x100, exec };
     let img = Image {
         data: &d,
+        bits: 64,
         base: 0x1_4000_0000,
         size: 0x200,
         entry: 0,
@@ -100,6 +103,7 @@ fn address_taken_and_tail_jump_start_functions() {
     let sec = |va, exec| Section { va, vsize: 0x100, raw: va, rsize: 0x100, exec };
     let img = Image {
         data: &d,
+        bits: 64,
         base: 0x1_4000_0000,
         size: 0x200,
         entry: 0,
@@ -127,6 +131,7 @@ fn follows_calls_and_jump_table() {
     d[0x104..0x108].copy_from_slice(&(-0xa0i32).to_le_bytes());
     let img = Image {
         data: &d,
+        bits: 64,
         base: 0x1_4000_0000,
         size: 0x200,
         entry: 0,
@@ -156,6 +161,7 @@ fn data_between_code_sections_is_not_code() {
     let sec = |va, exec| Section { va, vsize: 0x100, raw: va, rsize: 0x100, exec };
     let img = Image {
         data: &d,
+        bits: 64,
         base: 0x1_4000_0000,
         size: 0x300,
         entry: 0,
@@ -185,6 +191,7 @@ fn reads_imports_by_name_and_by_number() {
     (dirs[1], dirs[13]) = ((0x20, 40), (0x80, 64));
     let img = Image {
         data: &d,
+        bits: 64,
         base: 0x1_4000_0000,
         size: 0x200,
         entry: 0,
@@ -202,6 +209,79 @@ fn reads_imports_by_name_and_by_number() {
             row(0x1a0, "late.dll", Some(9), "late_9"),
         ]
     );
+    // x86 has slots of 4 bytes, and the mark for a number in the highest bit of each.
+    let mut d = d.clone();
+    d[0x104..0x108].copy_from_slice(&(1u32 << 31 | 3).to_le_bytes());
+    let img = Image { data: &d, bits: 32, base: 0x40_0000, ..img };
+    assert_eq!(
+        imports(&img)[..2],
+        [row(0x180, "WS2_32.dll", None, "alpha"), row(0x184, "WS2_32.dll", Some(3), "closesocket")]
+    );
+}
+
+/// An x86 program: code at 0x1000, data at 0x2000, relocations at 0x3000. Loaded at 0x400000.
+fn x86_program() -> Vec<u8> {
+    let mut d = vec![0u8; 0x4000];
+    d[0x1000..0x2000].fill(0xcc);
+    let mut put = |at: usize, bytes: &[u8]| d[at..at + bytes.len()].copy_from_slice(bytes);
+    // push ebp; mov ebp, esp; mov eax, [ebp+8]; cmp eax, 1; ja 0x1028; jmp [eax*4+0x401020]
+    put(0x1000, &[0x55, 0x8b, 0xec, 0x8b, 0x45, 8, 0x83, 0xf8, 1, 0x77, 0x1d, 0xff, 0x24, 0x85, 0x20, 0x10, 0x40, 0]);
+    put(0x1012, &[0xe8, 0x49, 0, 0, 0, 0xc3]); // case 0: call 0x1060; ret
+    put(0x1018, &[0x68, 0, 0x20, 0x40, 0, 0x59, 0xc3]); // case 1: push 0x402000; pop ecx; ret
+    put(0x1020, &[0x12, 0x10, 0x40, 0, 0x18, 0x10, 0x40, 0]);
+    put(0x1028, &[0x5d, 0xc3]);
+    // push 8; push 0x402020; call 0x1100; call 0x1078; ret, then a `__finally` block, called by the function itself
+    put(0x1060, &[0x6a, 8, 0x68, 0x20, 0x20, 0x40, 0, 0xe8, 0x94, 0, 0, 0, 0xe8, 7, 0, 0, 0, 0xc3]);
+    put(0x1078, &[0x33, 0xc0, 0xc3]);
+    // A constant between the code. It decodes as `inc eax; ret`, but nothing in front of it ends a function.
+    put(0x1081, &[0, 0, 0, 0x40, 0xc3]);
+    put(0x1100, &[0xc3]);
+    put(0x1120, &[0x8b, 0xff, 0x55, 0x8b, 0xec, 0x5d, 0xc3]); // only a pointer in the data leads here
+    put(0x1140, &[0xb8, 0x84, 0x10, 0x40, 0, 0xc3]); // uses the constant, but nothing leads here
+    put(0x2000, b"some text\0");
+    let numbers = [-2i32 as u32, 0, 0, 0, -2i32 as u32, 0, 0x40_1078]; // scope table
+    put(0x2020, &numbers.map(u32::to_le_bytes).concat());
+    put(0x2040, &0x40_1120u32.to_le_bytes());
+    let code = [0x100e, 0x1019, 0x1020, 0x1024, 0x1063, 0x1141].map(|a| a - 0x1000 | 0x3000u16);
+    put(0x3000, &[0x1000u32.to_le_bytes(), 20u32.to_le_bytes()].concat());
+    put(0x3008, &code.map(u16::to_le_bytes).concat());
+    put(0x3014, &[0x2000u32.to_le_bytes(), 12u32.to_le_bytes()].concat());
+    put(0x301c, &[0x3038u16, 0x3040].map(u16::to_le_bytes).concat());
+    d
+}
+
+#[test]
+fn finds_x86_functions() {
+    let d = x86_program();
+    let sec = |va, exec| Section { va, vsize: 0x1000, raw: va, rsize: 0x1000, exec };
+    for relocations in [(0x3000, 0x20), (0, 0)] {
+        let img = Image {
+            data: &d,
+            bits: 32,
+            base: 0x40_0000,
+            size: 0x4000,
+            entry: 0x1000,
+            dirs: [vec![(0, 0); 5], vec![relocations]].concat(),
+            secs: vec![sec(0x1000, true), sec(0x2000, false)],
+            memory: false,
+        };
+        let a = analyze(&img);
+        assert_eq!(a.tables, vec![(0x100b, 0x1020, vec![0x1012, 0x1018])]);
+        assert_eq!(
+            a.funcs.iter().map(|f| (f.start, f.end, f.root)).collect::<Vec<_>>(),
+            vec![
+                (0x1000, 0x102a, 0x1000),
+                (0x1060, 0x107b, 0x1060),
+                (0x1100, 0x1101, 0x1100),
+                (0x1120, 0x1127, 0x1120),
+                (0x1140, 0x1146, 0x1140),
+            ]
+        );
+        for x in [(0x1012, 0x1060, Kind::Call), (0x1018, 0x2000, Kind::Offset), (0x2040, 0x1120, Kind::Pointer)] {
+            assert!(a.xrefs.contains(&x), "{x:x?}");
+        }
+        assert_eq!(strings(&img, &a, &[]), vec![(0x2000, 10, false)]);
+    }
 }
 
 /// Everything the program does with an untrusted file, except writing the results.
@@ -209,20 +289,21 @@ fn run_all(data: &[u8]) -> bool {
     let Ok(img) = crate::image(data) else { return false };
     let a = analyze(&img);
     let names = rtti(&img, &a.rel);
-    strings(&img, &a.xrefs, &names);
+    strings(&img, &a, &names);
     imports(&img);
     export_names(&img);
     true
 }
 
+/// A file from the Windows folder: x64 in System32, x86 in SysWOW64.
 fn system_file(name: &str) -> Vec<u8> {
     let root = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into());
-    std::fs::read(format!("{root}\\System32\\{name}")).unwrap()
+    std::fs::read(format!("{root}\\{name}")).unwrap()
 }
 
 #[test]
-fn rejects_what_is_not_an_x64_pe() {
-    let good = system_file("version.dll");
+fn rejects_what_is_not_an_x64_or_x86_pe() {
+    let good = system_file("System32\\version.dll");
     assert!(run_all(&good));
     let pe = rd32(&good, 60).unwrap() as usize;
     let with = |at: usize, v: &[u8]| {
@@ -236,7 +317,8 @@ fn rejects_what_is_not_an_x64_pe() {
         b"just some text, long enough to hold a header ".repeat(20),
         good[..pe + 60].to_vec(),
         with(60, &u32::MAX.to_le_bytes()),     // header outside the file
-        with(pe + 4, &0x14cu16.to_le_bytes()), // 32-bit
+        with(pe + 4, &0xaa64u16.to_le_bytes()), // ARM64
+        with(pe + 4, &0x14cu16.to_le_bytes()), // x86, but with an x64 header
         with(pe + 6, &u16::MAX.to_le_bytes()), // more sections than the file has room for
         with(pe + 24 + 24, &u64::MAX.to_le_bytes()), // image base at the end of the address space
         with(pe + 24 + 56, &u32::MAX.to_le_bytes()), // image larger than 2 GB
@@ -249,10 +331,11 @@ fn rejects_what_is_not_an_x64_pe() {
 
 #[test]
 fn survives_truncated_files() {
-    let good = system_file("version.dll");
-    (0..good.len()).step_by(509).for_each(|n| {
-        run_all(&good[..n]);
-    });
+    for good in ["System32\\version.dll", "SysWOW64\\version.dll"].map(system_file) {
+        (0..good.len()).step_by(509).for_each(|n| {
+            run_all(&good[..n]);
+        });
+    }
 }
 
 /// Overwrites random values, mostly in headers and data, where the tables are. The seed is fixed.
@@ -280,12 +363,14 @@ fn corrupt(name: &str, rounds: usize) {
 
 #[test]
 fn survives_corrupt_headers_and_tables() {
-    corrupt("version.dll", 300);
+    corrupt("System32\\version.dll", 300);
+    corrupt("SysWOW64\\version.dll", 300);
 }
 
 #[test]
 fn survives_corrupt_cpp_exception_data() {
-    corrupt("msvcp_win.dll", 5);
+    corrupt("System32\\msvcp_win.dll", 5);
+    corrupt("SysWOW64\\msvcp_win.dll", 5);
 }
 
 /// A PDB file with nothing in it but its ID: header, directory map, directory, then stream 1.
@@ -344,7 +429,8 @@ fn reads_the_pdb_record_of_a_program() {
     fn image(data: &[u8]) -> Image<'_> {
         Image {
             data,
-            base: 0x1_4000_0000,
+        bits: 64,
+        base: 0x1_4000_0000,
             size: 0x100,
             entry: 0,
             dirs: [vec![(0, 0); 6], vec![(0, 56)]].concat(),

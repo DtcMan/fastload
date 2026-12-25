@@ -1,4 +1,4 @@
-//! Parallel static analysis of an x64 PE file: functions, instructions, references, jump tables, names and strings.
+//! Parallel static analysis of an x64 or x86 PE file: functions, instructions, references, jump tables, names and strings.
 //!
 //! All addresses in the output files are relative to the image base (RVAs). README.md describes the files.
 use rayon::slice::ParallelSliceMut;
@@ -15,6 +15,7 @@ mod query;
 mod tables;
 #[cfg(test)]
 mod tests;
+mod x86;
 
 use pe::Image;
 
@@ -42,7 +43,7 @@ fn open(path: &str) -> Res<memmap2::Mmap> {
 }
 
 fn image(data: &[u8]) -> Res<Image<'_>> {
-    let mut img = Image::parse(data).ok_or("not an x64 PE file")?;
+    let mut img = Image::parse(data).ok_or("not an x64 or x86 PE file")?;
     tables::fix_dump_sections(&mut img);
     Ok(img)
 }
@@ -55,7 +56,7 @@ fn analyze(input: &str, out: &str) -> Res<()> {
     let rtti = tables::rtti(&img, &a.rel);
     let imports = tables::imports(&img);
     let exports = tables::export_names(&img);
-    let strings = tables::strings(&img, &a.xrefs, &rtti);
+    let strings = tables::strings(&img, &a, &rtti);
 
     let dir = Path::new(out);
     std::fs::create_dir_all(dir)?;

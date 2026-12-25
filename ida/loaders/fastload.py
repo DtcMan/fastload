@@ -1,4 +1,4 @@
-"""IDA loader: maps an x64 PE file and runs the fastload analyzer on it. The plugin then creates the functions."""
+"""IDA loader: maps an x64 or x86 PE file and runs the fastload analyzer on it. The plugin then creates the functions."""
 import os
 import struct
 import subprocess
@@ -18,7 +18,7 @@ import ida_segregs
 import ida_typeinf
 import idc
 
-FORMAT = 'Fastload x64 PE'  # the plugin looks for this name
+FORMATS = {64: 'Fastload x64 PE', 32: 'Fastload x86 PE'}  # the plugin looks for these names
 # fastload.exe lives next to the "loaders" and "plugins" folders.
 EXE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'fastload.exe')
 
@@ -27,17 +27,19 @@ IMPORT_TABLE, LOAD_CONFIG = 12, 10  # data directories
 
 
 def read_header(li):
-    """(image base, entry point, sections, data directories), or None if this is not an x64 PE file."""
+    """(64 or 32 bits, image base, entry point, sections, data directories), or None if this is not an x64 or x86 PE file."""
     li.seek(0)
     d = li.read(4096) or b''  # None on error before IDA 9.0
     try:
         pe, = struct.unpack_from('<I', d, 60)
-        if d[:2] != b'MZ' or d[pe:pe + 4] != b'PE\0\0' or struct.unpack_from('<H', d, pe + 4)[0] != 0x8664:
+        machine, magic = struct.unpack_from('<H18xH', d, pe + 4)
+        bits = {(0x8664, 0x20B): 64, (0x14C, 0x10B): 32}.get((machine, magic))
+        if d[:2] != b'MZ' or d[pe:pe + 4] != b'PE\0\0' or not bits:
             return None
         count, = struct.unpack_from('<H', d, pe + 6)
         optional_size, = struct.unpack_from('<H', d, pe + 20)
         entry, = struct.unpack_from('<I', d, pe + 40)
-        base, = struct.unpack_from('<Q', d, pe + 48)
+        base, = struct.unpack_from('<Q', d, pe + 48) if bits == 64 else struct.unpack_from('<I', d, pe + 52)
         sections = []
         for i in range(count):
             s = pe + 24 + optional_size + 40 * i
@@ -45,11 +47,12 @@ def read_header(li):
             flags, = struct.unpack_from('<I', d, s + 36)
             name = d[s:s + 8].rstrip(b'\0').decode('latin1') or f'seg{i:03}'
             sections.append((name, va, vsize, raw_size, raw, flags))
-        dir_count, = struct.unpack_from('<I', d, pe + 132)
-        dirs = [struct.unpack_from('<II', d, pe + 136 + 8 * i) for i in range(min(dir_count, 16))]
+        dirs_at = pe + (136 if bits == 64 else 120)
+        dir_count, = struct.unpack_from('<I', d, dirs_at - 4)
+        dirs = [struct.unpack_from('<II', d, dirs_at + 8 * i) for i in range(min(dir_count, 16))]
     except struct.error:  # truncated
         return None
-    return base, entry, sections, dirs + [(0, 0)] * (16 - len(dirs))
+    return bits, base, entry, sections, dirs + [(0, 0)] * (16 - len(dirs))
 
 
 def is_compressed(filename):
@@ -62,24 +65,25 @@ def is_compressed(filename):
 
 
 def accept_file(li, filename):
+    header = read_header(li)
     # Before IDA 9.0, ida.exe has 32-bit addresses and leaves x64 files to ida64.exe.
-    if ida_idaapi.BADADDR != 0xFFFFFFFFFFFFFFFF or not read_header(li) or is_compressed(filename):
+    if not header or header[0] == 64 and ida_idaapi.BADADDR == 0xFFFFFFFF or is_compressed(filename):
         return 0
-    return {'format': FORMAT, 'processor': 'metapc', 'options': 1 | ida_loader.ACCEPT_FIRST}
+    return {'format': FORMATS[header[0]], 'processor': 'metapc', 'options': 1 | ida_loader.ACCEPT_FIRST}
 
 
-def add_segment(name, start, end, flags, selector, imports=False):
+def add_segment(bits, name, start, end, flags, selector, imports=False):
     s = ida_segment.segment_t()
     s.start_ea, s.end_ea = start, end
-    s.bitness = 2  # 64-bit
+    s.bitness = 2 if bits == 64 else 1
     s.align, s.comb, s.sel = ida_segment.saRelPara, ida_segment.scPub, selector
     s.perm = (1 if flags & EXECUTE else 0) | (2 if flags & WRITE else 0) | (4 if flags & READ else 0)
     kind = 'XTRN' if imports else 'CODE' if flags & EXECUTE else 'DATA'
     ida_segment.add_segm_ex(s, name, kind, ida_segment.ADDSEG_NOSREG | ida_segment.ADDSEG_NOAA | ida_segment.ADDSEG_QUIET)
 
 
-def add_segments(li, base, sections, dirs):
-    code, data, default_ds = (ida_segment.allocate_selector(0) for _ in range(3))
+def add_segments(li, bits, base, sections, dirs):
+    code, constants, data = (ida_segment.allocate_selector(0) for _ in range(3))
     imports, imports_end = dirs[IMPORT_TABLE][0], sum(dirs[IMPORT_TABLE])
     for name, va, vsize, raw_size, raw, flags in sections:
         end = va + max(vsize, raw_size)
@@ -88,40 +92,45 @@ def add_segments(li, base, sections, dirs):
             parts = [(name, va, imports, False), ('.idata', imports, imports_end, True), (name, imports_end, end, False)]
         for n, a, b, is_imports in parts:
             if a < b:
-                add_segment(n, base + a, base + b, flags, code if flags & EXECUTE else data, is_imports)
+                selector = code if flags & EXECUTE else data if flags & WRITE else constants
+                add_segment(bits, n, base + a, base + b, flags, selector, is_imports)
         if raw_size:
             li.file2base(raw, base + va, base + va + raw_size, 1)
-    ida_segregs.set_default_dataseg(default_ds)
+    ida_segregs.set_default_dataseg(data)
 
 
-def add_types(results):
+def add_types(bits, results):
     """The same environment as IDA's own PE loader: Visual C++ and the Windows API types."""
     ida_ida.inf_set_filetype(idc.FT_PE)
     ida_typeinf.set_compiler_id(idc.COMP_MS)
-    ida_typeinf.add_til('mssdk64_win7', ida_typeinf.ADDTIL_DEFAULT)
+    if bits == 32:
+        ida_ida.inf_set_cc_cm(ida_ida.inf_get_cc_cm() & ~ida_typeinf.CM_CC_MASK | ida_typeinf.CM_CC_STDCALL)
+    suffix = '64' if bits == 64 else ''
+    ida_typeinf.add_til(f'mssdk{suffix}_win7', ida_typeinf.ADDTIL_DEFAULT)
     with open(os.path.join(results, 'imports.tsv'), encoding='utf-8') as f:
         if any(line.split('\t')[1].lower() == 'ntdll.dll' for line in f):
-            ida_typeinf.add_til('ntapi64_win7', ida_typeinf.ADDTIL_DEFAULT)
+            ida_typeinf.add_til(f'ntapi{suffix}_win7', ida_typeinf.ADDTIL_DEFAULT)
 
 
-def name_security_variables(config):
+def name_security_variables(bits, config):
     """Stack cookie and Control Flow Guard pointers, from the load configuration directory at `config`."""
+    size = bits // 8
     for offset, name, declaration in (
-        (88, '__security_cookie', 'uintptr_t __security_cookie;'),
-        (112, '__guard_check_icall_fptr', None),
-        (120, '__guard_dispatch_icall_fptr', None),
+        (88 if bits == 64 else 60, '__security_cookie', 'uintptr_t __security_cookie;'),
+        (112 if bits == 64 else 72, '__guard_check_icall_fptr', None),
+        (120 if bits == 64 else 76, '__guard_dispatch_icall_fptr', None),
     ):
-        if ida_bytes.get_dword(config) < offset + 8:
+        if ida_bytes.get_dword(config) < offset + size:
             continue
-        ea = ida_bytes.get_qword(config + offset)
-        if ida_segment.getseg(ea):
-            ida_bytes.create_data(ea, ida_bytes.FF_QWORD, 8, ida_idaapi.BADADDR)
-            ida_name.set_name(ea, name, ida_name.SN_NOWARN)
+        ea = ida_bytes.get_qword(config + offset) if bits == 64 else ida_bytes.get_dword(config + offset)
+        if ea and ida_segment.getseg(ea):
+            ida_bytes.create_data(ea, ida_bytes.FF_QWORD if bits == 64 else ida_bytes.FF_DWORD, size, ida_idaapi.BADADDR)
+            ida_name.set_name(ea, name if bits == 64 else '_' + name, ida_name.SN_NOWARN)  # x86 names have one more
             if declaration:
                 ida_typeinf.apply_cdecl(None, ea, declaration)
 
 
-def note_header(li, results, base, dirs):
+def note_header(li, results, bits, base, dirs):
     """What IDA's own PE loader leaves in the database for other parts of IDA. See pe.h in the SDK.
 
     The header leads to the exception table, which IDA uses for the size of stack frames.
@@ -130,10 +139,13 @@ def note_header(li, results, base, dirs):
     node = ida_netnode.netnode('$ PE header', 0, True)
     li.seek(60)
     li.seek(struct.unpack('<I', li.read(4))[0])
-    d = li.read(136)
-    # In the layout of a 32-bit header: the four stack and heap sizes are cut to 32 bits.
-    sizes = [size & 0xFFFFFFFF for size in struct.unpack_from('<4Q', d, 96)]
-    node.set(d[:96] + struct.pack('<4I', *sizes) + d[128:] + b''.join(struct.pack('<II', *entry) for entry in dirs))
+    if bits == 64:  # in the layout of a 32-bit header: the four stack and heap sizes are cut to 32 bits
+        d = li.read(136)
+        sizes = [size & 0xFFFFFFFF for size in struct.unpack_from('<4Q', d, 96)]
+        d = d[:96] + struct.pack('<4I', *sizes) + d[128:]
+    else:
+        d = li.read(120)
+    node.set(d + b''.join(struct.pack('<II', *entry) for entry in dirs))
     node.altset(ida_netnode.BADNODE - 1, base)  # PE_ALT_IMAGEBASE
     with open(os.path.join(results, 'pdb.tsv'), encoding='utf-8') as f:
         for line in f:
@@ -143,7 +155,7 @@ def note_header(li, results, base, dirs):
 
 
 def load_file(li, neflags, fmt):
-    base, entry, sections, dirs = read_header(li)
+    bits, base, entry, sections, dirs = read_header(li)
     path = ida_nalt.get_input_file_path()
     results = path + '.fastload'
     try:
@@ -156,18 +168,19 @@ def load_file(li, neflags, fmt):
         return 0
 
     ida_idp.set_processor_type('metapc', ida_idp.SETPROC_LOADER)
-    ida_ida.inf_set_64bit(True)
+    ida_ida.inf_set_32bit(True)
+    ida_ida.inf_set_64bit(bits == 64)  # IDA 9 starts with True
     ida_nalt.set_imagebase(base)
     ida_auto.enable_auto(False)
-    add_types(results)
+    add_types(bits, results)
     with open(os.path.join(results, 'layout.txt')) as f:
         if f.read() == 'memory':  # a raw memory dump: every section is at its address, not at its file offset
             sections = [(name, va, vsize, max(0, min(max(vsize, raw_size), li.size() - va)), va, flags)
                         for name, va, vsize, raw_size, _, flags in sections]
-    add_segments(li, base, sections, dirs)
-    note_header(li, results, base, dirs)
+    add_segments(li, bits, base, sections, dirs)
+    note_header(li, results, bits, base, dirs)
     if dirs[LOAD_CONFIG][0]:
-        name_security_variables(base + dirs[LOAD_CONFIG][0])
+        name_security_variables(bits, base + dirs[LOAD_CONFIG][0])
     if entry:
         ida_entry.add_entry(base + entry, base + entry, 'start', False)
     return 1

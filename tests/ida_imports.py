@@ -1,4 +1,4 @@
-"""Checks IDA's list of imports after loading a small made-up file with fastload. Needs IDA 9 or newer.
+"""Checks IDA's list of imports after loading small made-up x64 and x86 files with fastload. Needs IDA 9 or newer.
 
     cargo build --release
     copy target\\release\\fastload.exe ida
@@ -10,7 +10,7 @@ import struct
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BASE, CODE, DATA = 0x140000000, 0x1000, 0x2000  # addresses in the made-up file
+BASE, CODE, DATA = 0x10000000, 0x1000, 0x2000  # addresses in the made-up files
 
 IMPORTS = [
     ('KERNEL32.dll', ['GetTickCount', 'Sleep']),
@@ -19,7 +19,7 @@ IMPORTS = [
     ('WINSPOOL.DRV', ['OpenPrinterW']),
 ]
 DELAYED = [('KERNEL32.dll', ['Beep']), ('late.dll', [9])]
-# What IDA's own PE loader lists for this file: module, then name and ordinal.
+# What IDA's own PE loader lists for these files: module, then name and ordinal.
 EXPECTED = [
     ('KERNEL32', [('GetTickCount', 0), ('Sleep', 0)]),
     ('WS2_32', [('WSASocketW', 0), ('closesocket', 3)]),
@@ -30,8 +30,9 @@ EXPECTED = [
 ]
 
 
-def make_exe(path):
-    """An x64 exe with one function, which calls every import."""
+def make_exe(path, bits):
+    """An exe with one function, which calls every import."""
+    width, number, by_ordinal = (8, 'Q', 1 << 63) if bits == 64 else (4, 'I', 1 << 31)
     delayed_at = 20 * (len(IMPORTS) + 1)
     data = bytearray(delayed_at + 32 * (len(DELAYED) + 1))
     slots = []
@@ -43,9 +44,9 @@ def make_exe(path):
 
     def tables(module, entries):
         name = put(module.encode() + b'\0')
-        thunks = [1 << 63 | e if isinstance(e, int) else put(b'\0\0' + e.encode() + b'\0') for e in entries]
-        names, addresses = (put(struct.pack(f'<{len(thunks) + 1}Q', *thunks, 0)) for _ in range(2))
-        slots.extend(addresses + 8 * i for i in range(len(entries)))
+        thunks = [by_ordinal | e if isinstance(e, int) else put(b'\0\0' + e.encode() + b'\0') for e in entries]
+        names, addresses = (put(struct.pack(f'<{len(thunks) + 1}{number}', *thunks, 0)) for _ in range(2))
+        slots.extend(addresses + width * i for i in range(len(entries)))
         return name, names, addresses
 
     for i, entry in enumerate(IMPORTS):
@@ -55,17 +56,19 @@ def make_exe(path):
         name, names, addresses = tables(*entry)
         struct.pack_into('<8I', data, delayed_at + 32 * i, 1, name, 0, addresses, names, 0, 0, 0)
 
-    code = b'\x48\x83\xec\x28'  # sub rsp, 28h
-    for slot in slots:
-        code += b'\xff\x15' + struct.pack('<i', slot - CODE - len(code) - 6)  # call [slot]
-    code += b'\x48\x83\xc4\x28\xc3'  # add rsp, 28h; ret
+    code = b'\x48\x83\xec\x28' if bits == 64 else b''  # sub rsp, 28h
+    for slot in slots:  # call [slot]
+        code += b'\xff\x15' + struct.pack('<I', slot - CODE - len(code) - 6 if bits == 64 else BASE + slot)
+    code += b'\x48\x83\xc4\x28\xc3' if bits == 64 else b'\xc3'  # add rsp, 28h; ret
 
     dirs = [(0, 0)] * 16
     dirs[1], dirs[13] = (DATA, delayed_at), (DATA + delayed_at, 32 * (len(DELAYED) + 1))
     header = b'MZ'.ljust(60, b'\0') + struct.pack('<I', 64) + b'PE\0\0'
-    header += struct.pack('<HHIIIHH', 0x8664, 2, 0, 0, 0, 240, 0x22)
-    header += struct.pack('<HBBIIIIIQII', 0x20b, 14, 0, 0x200, 0x1000, 0, CODE, CODE, BASE, 0x1000, 0x200)
-    header += struct.pack('<6HIIIIHH4QII', 6, 0, 0, 0, 6, 0, 0, 0x3000, 0x200, 0, 3, 0, 1 << 20, 4096, 1 << 20, 4096, 0, 16)
+    machine, flags, magic = (0x8664, 0x22, 0x20b) if bits == 64 else (0x14c, 0x102, 0x10b)
+    header += struct.pack('<HHIIIHH', machine, 2, 0, 0, 0, 208 + 4 * width, flags)
+    header += struct.pack('<HBBIIIII', magic, 14, 0, 0x200, 0x1000, 0, CODE, CODE)
+    header += struct.pack('<Q', BASE) if bits == 64 else struct.pack('<II', DATA, BASE)
+    header += struct.pack(f'<II6HIIIIHH4{number}II', 0x1000, 0x200, 6, 0, 0, 0, 6, 0, 0, 0x3000, 0x200, 0, 3, 0, 1 << 20, 4096, 1 << 20, 4096, 0, 16)
     header += b''.join(struct.pack('<II', *d) for d in dirs)
     for name, start, size, offset, flags in (
         (b'.text', CODE, 0x200, 0x200, 0x60000020),
@@ -103,8 +106,15 @@ def main(ida):
     folder = os.path.join(ROOT, 'target', 'ida_imports')
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
-    path = os.path.join(folder, 'imports.exe')
-    make_exe(path)
+    for bits in 64, 32:
+        check(os.path.join(folder, f'imports{bits}.exe'), bits)
+    print('ok')
+
+
+def check(path, bits):
+    import idapro
+
+    make_exe(path, bits)
     assert idapro.open_database(path, False) == 0
     import fastload_plugin
     import ida_loader
@@ -116,7 +126,7 @@ def main(ida):
         for _ in fastload_plugin.open_results().work():
             pass
 
-    assert ida_loader.get_file_type_name() == fastload_plugin.FORMAT
+    assert fastload_plugin.FORMATS[ida_loader.get_file_type_name()] == bits
     finish()
     modules, addresses = imports()
     assert modules == EXPECTED, modules
@@ -140,7 +150,6 @@ def main(ida):
         assert ida_name.get_name(by_name) == 'my_name'
         assert ida_name.get_name(by_ordinal) == 'my_ordinal'
     idapro.close_database(False)
-    print('ok')
 
 
 if __name__ == '__main__':

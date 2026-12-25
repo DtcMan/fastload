@@ -32,7 +32,7 @@ import ida_ua
 import ida_xref
 import idautils
 
-FORMAT = 'Fastload x64 PE'  # the name the loader gives
+FORMATS = {'Fastload x64 PE': 64, 'Fastload x86 PE': 32}  # the names the loader gives, and the size of addresses
 # fastload.exe lives next to the "loaders" and "plugins" folders.
 EXE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'fastload.exe')
 
@@ -45,7 +45,7 @@ PROLOGUE = 64  # bytes at the start of a function that show IDA the size of its 
 PDB_WITH_DATA = 3  # tells IDA's PDB plugin to take file and image base from the database. See pdb.hpp in the SDK.
 NAME_FLAGS = ida_name.SN_NOWARN | ida_name.SN_NOCHECK | ida_name.SN_FORCE
 AUTO_QUEUES = [getattr(ida_auto, n) for n in dir(ida_auto) if n.startswith('AU_') and n not in ('AU_NONE', 'AU_FINAL')]
-SIGNATURES = ('vc64_14', 'vc64ucrt', 'vc64seh')
+SIGNATURES = {64: ('vc64_14', 'vc64ucrt', 'vc64seh'), 32: ('vc32_14', 'vc32ucrt', 'vcseh')}
 
 
 def read_column(path):
@@ -59,7 +59,8 @@ def read_column(path):
 def find_import_module():
     """import_module() of IDA's own library, see loader.hpp in the IDA SDK. IDAPython can only read the list."""
     # Before IDA 9.0, the library with 64-bit addresses is ida64.dll. Later versions only have ida.dll.
-    libraries = [os.path.join(ida_diskio.idadir(''), name) for name in ('ida64.dll', 'ida.dll')]
+    names = ('ida.dll',) if ida_idaapi.BADADDR == 0xFFFFFFFF else ('ida64.dll', 'ida.dll')
+    libraries = [os.path.join(ida_diskio.idadir(''), name) for name in names]
     try:
         f = ctypes.PyDLL(next(filter(os.path.exists, libraries))).import_module
     except (StopIteration, OSError, AttributeError) as e:
@@ -76,7 +77,8 @@ class Results:
     Addresses named `rva` are relative to the image base.
     """
 
-    def __init__(self, folder):
+    def __init__(self, folder, bits):
+        self.bits = bits
         self.base = ida_nalt.get_imagebase()
         self.dir = folder
         self.insn = ida_ua.insn_t()
@@ -134,12 +136,13 @@ class Results:
         return self.make_insn(self.start[i]) and ida_funcs.add_func(s, e)
 
     def pointer(self, ea, target):
-        absolute = ida_bytes.get_qword(ea) == target
+        width, unit = (8, ida_bytes.FF_QWORD) if self.bits == 64 else (4, ida_bytes.FF_DWORD)
+        absolute = (ida_bytes.get_qword(ea) if width == 8 else ida_bytes.get_dword(ea)) == target
         head = ida_bytes.get_item_head(ea)
-        if ida_bytes.get_item_size(head) > (8 if absolute else 4):  # an array or struct, from the PDB or eh_parse
+        if ida_bytes.get_item_size(head) > (width if absolute else 4):  # an array or struct, from the PDB or eh_parse
             ea = head
         elif absolute:
-            ida_bytes.create_data(ea, ida_bytes.FF_QWORD | ida_bytes.FF_0OFF, 8, ida_idaapi.BADADDR)
+            ida_bytes.create_data(ea, unit | ida_bytes.FF_0OFF, width, ida_idaapi.BADADDR)
         else:  # image-relative, as in exception and guard tables
             ida_bytes.create_data(ea, ida_bytes.FF_DWORD, 4, ida_idaapi.BADADDR)
         # IDA only adds this itself during auto-analysis.
@@ -232,9 +235,13 @@ class Results:
             for root in self.tails:  # try blocks can be in one part and their handlers in another
                 yield self.add_tails(root)
             yield self.add_try_blocks()
-            yield from self.exception_table()
+            if self.bits == 64:
+                yield from self.exception_table()
             self.node.altset(TRY_BLOCKS, 1)
         yield from self.analyse_all()
+        if self.bits == 32 and self.node.altval(TRY_BLOCKS) == 1:
+            self.end_analysis(final_pass=True)  # eh_parse left out functions that share a handler with another one
+            self.node.altset(TRY_BLOCKS, 2)
 
     def create(self):
         """Names, functions, strings and library functions."""
@@ -252,7 +259,7 @@ class Results:
         starts = [s for s, r in zip(self.start, self.root) if s == r]
         used = [self.has_code_ref(s) for s in starts]
         for want in (True, False):
-            for sig in SIGNATURES:  # one file at a time: switching makes IDA load it again
+            for sig in SIGNATURES[self.bits]:  # one file at a time: switching makes IDA load it again
                 for s, u in zip(starts, used):
                     if u == want:
                         yield ida_funcs.apply_idasgn_to(sig, self.base + s, False)
@@ -282,23 +289,32 @@ class Results:
         """Try blocks in the listing and C++ catch blocks in pseudocode, by IDA's own plugins eh_parse and eh34."""
         if not ida_netnode.netnode('$ PE header', 0, True).valobj():  # they read it. fastload 0.1.5 and older did not write it.
             return
-        flags = ida_ida.inf_get_af()
         self.loading = True
         ida_kernwin.show_wait_box('HIDECANCEL\nFastload: adding try blocks')  # minutes in a program of hundreds of MB
         try:
             ida_loader.load_and_run_plugin('eh_parse', 0)
-            # eh34 (since IDA 9.0) starts when IDA reports the end of its analysis. That is at once with nothing in its
-            # queues, which analyse_all() does not need, and without the final pass, which makes code of everything left.
-            for queue in AUTO_QUEUES:
-                ida_auto.auto_unmark(ida_ida.inf_get_min_ea(), ida_ida.inf_get_max_ea(), queue)
-            ida_ida.inf_set_af(flags & ~ida_ida.AF_FINAL)
-            was = ida_auto.enable_auto(True)
-            ida_auto.auto_wait()
-            ida_auto.enable_auto(was)
+            self.end_analysis()  # eh34 (since IDA 9.0) starts at this
         finally:
-            ida_ida.inf_set_af(flags)
             ida_kernwin.hide_wait_box()
             self.loading = False
+
+    def end_analysis(self, final_pass=False):
+        """Have IDA report the end of its analysis, which its plugins wait for.
+
+        That is at once with nothing in its queues, which analyse_all() does not need. The final pass makes code of
+        everything left, so it is only for when all functions are there.
+        """
+        for queue in AUTO_QUEUES:
+            ida_auto.auto_unmark(ida_ida.inf_get_min_ea(), ida_ida.inf_get_max_ea(), queue)
+        flags = ida_ida.inf_get_af()
+        if not final_pass:
+            ida_ida.inf_set_af(flags & ~ida_ida.AF_FINAL)
+        was = ida_auto.enable_auto(True)
+        try:
+            ida_auto.auto_wait()
+        finally:
+            ida_auto.enable_auto(was)
+            ida_ida.inf_set_af(flags)
 
     def add_imports(self):
         """Name the imports and fill IDA's Imports window. Names the user gave are kept."""
@@ -316,8 +332,9 @@ class Results:
                     node.altset(int(ordinal[0]), ea)
                 else:
                     node.supset_ea(ea, name)
-            # "win/64" is where IDA keeps the names of functions that are imported by number, such as those of MFC.
-            import_module(os.path.splitext(module)[0].encode(), None, node.index(), None, b'win/64')
+            # Where IDA keeps the names of functions that are imported by number, such as those of MFC.
+            names_of = b'win/64' if self.bits == 64 else b'win'
+            import_module(os.path.splitext(module)[0].encode(), None, node.index(), None, names_of)
             for ea, name, before in names:
                 if before not in ('', name):
                     ida_name.set_name(ea, before, NAME_FLAGS)
@@ -377,6 +394,8 @@ class Results:
         The progress is kept in the database, so this continues after save and reopen.
         """
         for i in range(self.node.altval(0), len(self.start)):
+            if i and self.start[i] == self.start[i - 1]:  # the same part, for another function that shares it
+                continue
             yield from self.body(i)
             s, e = self.base + self.start[i], self.base + self.end[i]
             is_main = self.start[i] == self.root[i]
@@ -454,8 +473,9 @@ class Results:
 
 def open_results():
     folder = ida_nalt.get_input_file_path() + '.fastload'
-    if ida_loader.get_file_type_name() == FORMAT and os.path.isdir(folder):
-        return Results(folder)
+    bits = FORMATS.get(ida_loader.get_file_type_name())
+    if bits and os.path.isdir(folder):
+        return Results(folder, bits)
 
 
 class decompiler_hooks_t(ida_hexrays.Hexrays_Hooks):

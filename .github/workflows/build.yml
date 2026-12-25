@@ -41,5 +41,5 @@ jobs:
       - run: cd fastload && zip -r "../$ARCHIVE" . && sha256sum fastload.exe "../$ARCHIVE"
       - run: >
           gh release create "$GITHUB_REF_NAME" "$ARCHIVE" --repo "$GITHUB_REPOSITORY" --verify-tag
-          --title "fastload $GITHUB_REF_NAME" --notes "For x64 Windows files in IDA 7.5 or newer, tested with 9.3 only.
+          --title "fastload $GITHUB_REF_NAME" --notes "For x64 and x86 Windows files in IDA 7.5 or newer, tested with 9.3 only.
           To install, unzip and follow the Install section of README.md."

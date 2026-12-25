@@ -1,5 +1,5 @@
 //! What the file says about itself: exception data, relocations, imports, exports, RTTI and strings.
-use crate::analysis::{Kind, Xref};
+use crate::analysis::{Analysis, Kind};
 use crate::pe::{Image, rd, rd16, rd32};
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -39,6 +39,9 @@ fn unwind_root(img: &Image, mut start: u32, mut info: u32) -> u32 {
 
 /// The exception table: one range for nearly every function that is not a leaf.
 pub fn pdata(img: &Image) -> Vec<Range> {
+    if img.bits == 32 {
+        return vec![];
+    }
     let (rva, size) = img.dir(3);
     let d = img.at(rva);
     let mut v: Vec<_> = d[..d.len().min(size as usize)]
@@ -192,23 +195,29 @@ fn handlers(img: &Image, data: u32, start: u32, end: u32) -> Option<Vec<(u32, u3
     out.iter().all(|h| img.exec(h.1)).then_some(out)
 }
 
-/// Control Flow Guard's list of valid call targets, from the load configuration.
+/// Control Flow Guard's list of valid call targets, from the load configuration. On x86 also the exception handlers.
 pub fn guard_table(img: &Image) -> Vec<(u32, u32)> {
     let c = img.at(img.dir(10).0);
-    let q = |o| rd::<8>(c, o).map(u64::from_le_bytes);
-    let (Some(size), Some(table), Some(n), Some(flags)) = (rd32(c, 0), q(128), q(136), rd32(c, 144)) else {
-        return vec![];
+    let Some(size) = rd32(c, 0).filter(|_| img.dir(10).0 != 0) else { return vec![] };
+    let list = |table: usize, step: usize| {
+        let end = table + 2 * img.width() as usize;
+        let at = img.pointer(c, table).filter(|_| size as usize >= end)?;
+        let (d, n) = (img.at(at), rd32(c, table + img.width() as usize)? as usize);
+        Some((0..n).map_while(move |i| rd32(d, step * i).map(|t| (at + (step * i) as u32, t))))
     };
-    let Some(at) = img.rva(table).filter(|_| img.dir(10).0 != 0 && size >= 148) else { return vec![] };
-    let (d, step) = (img.at(at), 4 + (flags >> 28) as usize);
-    (0..n as usize)
-        .map_while(|i| rd32(d, step * i).map(|t| (at + (step * i) as u32, t)))
-        .filter(|x| img.exec(x.1))
-        .collect()
+    let (table, flags) = if img.bits == 64 { (128, 144) } else { (80, 88) };
+    let guard = rd32(c, flags)
+        .filter(|_| size as usize >= flags + 4)
+        .and_then(|flags| list(table, 4 + (flags >> 28) as usize));
+    let handlers = (img.bits == 32).then(|| list(64, 4)).flatten();
+    guard.into_iter().flatten().chain(handlers.into_iter().flatten()).filter(|x| img.exec(x.1)).collect()
 }
 
 /// (location, target) for every handler, place to go on after one, and split function part in the exception data.
 pub fn eh_functions(img: &Image) -> Vec<(u32, u32)> {
+    if img.bits == 32 {
+        return vec![];
+    }
     let (rva, size) = img.dir(3);
     let d = img.at(rva);
     d[..d.len().min(size as usize)]
@@ -257,7 +266,7 @@ pub fn exports(img: &Image) -> Vec<u32> {
         .collect()
 }
 
-/// (location, target) for every 64-bit base relocation.
+/// (location, target) for every base relocation of a full-size pointer.
 pub fn relocs(img: &Image) -> Vec<(u32, u32)> {
     let (rva, size) = img.dir(5);
     let mut d = img.at(rva);
@@ -276,18 +285,18 @@ pub fn relocs(img: &Image) -> Vec<(u32, u32)> {
         .flat_map_iter(|&(page, b)| {
             b.as_chunks().0.iter().filter_map(move |&e| {
                 let e = u16::from_le_bytes(e);
-                if e >> 12 != 10 {
+                if e >> 12 != if img.bits == 64 { 10 } else { 3 } {
                     return None;
                 }
                 let at = page.checked_add((e & 0xfff) as u32)?;
-                Some((at, img.rva(rd(img.at(at), 0).map(u64::from_le_bytes)?)?))
+                Some((at, img.pointer(img.at(at), 0)?))
             })
         })
         .collect()
 }
 
 /// NUL-terminated text at `rva`: (byte length including the terminator, is UTF-16). At least five characters.
-fn text_at(img: &Image, rva: u32) -> Option<(u32, bool)> {
+pub fn text_at(img: &Image, rva: u32) -> Option<(u32, bool)> {
     let d = img.at(rva);
     let ok = |c: u8| matches!(c, 0x20..=0x7e | b'\t' | b'\n' | b'\r');
     let n = d.iter().take_while(|&&c| ok(c)).count();
@@ -299,13 +308,16 @@ fn text_at(img: &Image, rva: u32) -> Option<(u32, bool)> {
 }
 
 /// Strings that something refers to; a reference into the middle of another string is not a new one.
-pub fn strings(img: &Image, xrefs: &[Xref], rtti: &[(u32, String)]) -> Vec<(u32, u32, bool)> {
-    let mut t: Vec<u32> = xrefs
+pub fn strings(img: &Image, a: &Analysis, rtti: &[(u32, String)]) -> Vec<(u32, u32, bool)> {
+    // Older x86 compilers keep strings between the code.
+    let code = |rva| img.exec(rva) && (img.bits == 64 || a.heads.get(rva));
+    let mut t: Vec<u32> = a
+        .xrefs
         .par_iter()
-        .filter(|x| matches!(x.2, Kind::Offset | Kind::Pointer | Kind::Read) && !img.exec(x.1))
+        .filter(|x| matches!(x.2, Kind::Offset | Kind::Pointer | Kind::Read) && !code(x.1))
         .map(|x| x.1)
         .collect();
-    t.extend(rtti.iter().filter(|r| r.1.starts_with("??_R0")).map(|r| r.0 + 16));
+    t.extend(rtti.iter().filter(|r| r.1.starts_with("??_R0")).map(|r| r.0 + 2 * img.width()));
     t.par_sort_unstable();
     t.dedup();
     let mut v: Vec<_> = t.par_iter().filter_map(|&a| text_at(img, a).map(|(n, w)| (a, n, w))).collect();
@@ -390,6 +402,7 @@ fn ordinal_name(module: &str, ord: u64) -> Option<&'static str> {
 /// (address, module, ordinal if imported by number, name) of every import slot, normal and delay-loaded.
 pub fn imports(img: &Image) -> Vec<(u32, String, Option<u64>, String)> {
     let mut v = vec![];
+    let width = img.width() as usize;
     // (directory, descriptor size, offsets of: module name, name table, address table)
     for (dir, size, name, int, iat) in [(1, 20, 12, 0, 16), (13, 32, 4, 16, 12)] {
         let d = img.at(img.dir(dir).0);
@@ -401,11 +414,14 @@ pub fn imports(img: &Image) -> Vec<(u32, String, Option<u64>, String)> {
             let (Some(module), true) = (cstr(img, f(name)), f(iat) != 0) else { break };
             let names = img.at(if f(int) != 0 { f(int) } else { f(iat) });
             // A damaged table can repeat the same names endlessly; there is no room for more slots than this.
-            for i in 0..(img.size as usize / 8).saturating_sub(v.len()) {
-                let Some(t) = rd::<8>(names, 8 * i).map(u64::from_le_bytes).filter(|&t| t != 0) else {
-                    break;
+            for i in 0..(img.size as usize / width).saturating_sub(v.len()) {
+                let thunk = if img.bits == 64 {
+                    rd(names, 8 * i).map(u64::from_le_bytes)
+                } else {
+                    rd32(names, 4 * i).map(u64::from)
                 };
-                let ordinal = (t >> 63 != 0).then_some(t & 0xffff);
+                let Some(t) = thunk.filter(|&t| t != 0) else { break };
+                let ordinal = (t >> (img.bits - 1) != 0).then_some(t & 0xffff);
                 let n = if let Some(o) = ordinal {
                     let numbered = || format!("{}_{o}", module.trim_end_matches(".dll"));
                     ordinal_name(&module, o).map_or_else(numbered, String::from)
@@ -415,7 +431,7 @@ pub fn imports(img: &Image) -> Vec<(u32, String, Option<u64>, String)> {
                         None => break,
                     }
                 };
-                v.push((f(iat).wrapping_add(8 * i as u32), module.clone(), ordinal, n));
+                v.push((f(iat).wrapping_add((width * i) as u32), module.clone(), ordinal, n));
             }
         }
     }
@@ -450,20 +466,25 @@ pub fn mangle(n: i32) -> String {
 
 /// Decorated names of MSVC RTTI structures and vftables, found through relocated pointers.
 pub fn rtti(img: &Image, rel: &[(u32, u32)]) -> Vec<(u32, String)> {
-    let class = |td: u32| cstr(img, td.wrapping_add(16)).filter(|n| n.starts_with(".?A") && n.len() > 5);
+    let width = img.width();
+    // Relative to the image base on x64, full pointers on x86.
+    let link = |d: &[u8], o| if img.bits == 64 { rd32(d, o) } else { img.pointer(d, o) };
+    let class = |td: u32| cstr(img, td.wrapping_add(2 * width)).filter(|n| n.starts_with(".?A") && n.len() > 5);
     let mut v: Vec<(u32, String)> = rel
         .par_iter()
         .flat_map_iter(|&(at, col)| {
             let (c, mut o) = (img.at(col), vec![]);
-            // A complete object locator starts with signature 1 and holds its own address.
-            if rd32(c, 0) != Some(1) || rd32(c, 20) != Some(col) {
-                return o;
-            }
-            let (Some(td), Some(chd)) = (rd32(c, 12), rd32(c, 16)) else { return o };
+            // A complete object locator starts with signature 1 and holds its own address. On x86 the signature is 0.
+            let ok = if img.bits == 64 {
+                rd32(c, 0) == Some(1) && rd32(c, 20) == Some(col)
+            } else {
+                rd32(c, 0) == Some(0)
+            };
+            let (Some(td), Some(chd), true) = (link(c, 12), link(c, 16), ok) else { return o };
             let Some(raw) = class(td) else { return o };
             let name = &raw[4..];
             o.push((col, format!("??_R4{name}6B@")));
-            o.push((at + 8, format!("??_7{name}6B@")));
+            o.push((at + width, format!("??_7{name}6B@")));
             // Base classes without a vftable of their own are only reachable through the hierarchy.
             let (mut todo, mut seen) = (vec![(td, chd)], HashSet::new());
             while let Some((td, chd)) = todo.pop() {
@@ -471,13 +492,14 @@ pub fn rtti(img: &Image, rel: &[(u32, u32)]) -> Vec<(u32, String)> {
                 o.push((td, format!("??_R0{}@8", &raw[1..])));
                 o.push((chd, format!("??_R3{}8", &raw[4..])));
                 let h = img.at(chd);
-                let (Some(n), Some(bases)) = (rd32(h, 8), rd32(h, 12)) else { continue };
+                let (Some(n), Some(bases)) = (rd32(h, 8), link(h, 12)) else { continue };
                 o.push((bases, format!("??_R2{}8", &raw[4..])));
                 for i in 0..n.min(1024) as usize {
-                    let Some(b) = rd32(img.at(bases), 4 * i) else { break };
+                    let Some(b) = link(img.at(bases), 4 * i) else { break };
                     let d = img.at(b);
                     let f = |x| rd32(d, x).unwrap_or(0) as i32;
-                    let Some(c) = class(f(0) as u32) else { continue };
+                    let Some(base) = link(d, 0) else { continue };
+                    let Some(c) = class(base) else { continue };
                     o.push((
                         b,
                         format!(
@@ -489,8 +511,10 @@ pub fn rtti(img: &Image, rel: &[(u32, u32)]) -> Vec<(u32, String)> {
                             &c[4..]
                         ),
                     ));
-                    if f(20) & 0x40 != 0 {
-                        todo.push((f(0) as u32, f(24) as u32));
+                    if f(20) & 0x40 != 0
+                        && let Some(chd) = link(d, 24)
+                    {
+                        todo.push((base, chd));
                     }
                 }
             }
@@ -509,13 +533,10 @@ pub fn scan_pointers(img: &Image) -> Vec<(u32, u32)> {
         .filter(|s| !s.exec)
         .flat_map(|s| {
             img.at(s.va)
-                .par_chunks_exact(8)
+                .par_chunks_exact(img.width() as usize)
                 .enumerate()
                 .filter_map(|(i, c)| {
-                    Some((
-                        s.va + 8 * i as u32,
-                        img.rva(u64::from_le_bytes(c.try_into().unwrap())).filter(|&t| t >= 0x1000)?,
-                    ))
+                    Some((s.va + img.width() * i as u32, img.pointer(c, 0).filter(|&t| t >= 0x1000)?))
                 })
                 .collect::<Vec<_>>()
         })

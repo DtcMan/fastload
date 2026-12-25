@@ -1,4 +1,4 @@
-//! Headers and sections of an x64 PE file. The file is untrusted: every read is checked.
+//! Headers and sections of an x64 or x86 PE file. The file is untrusted: every read is checked.
 use iced_x86::{Decoder, DecoderOptions};
 
 pub struct Section {
@@ -11,6 +11,8 @@ pub struct Section {
 
 pub struct Image<'a> {
     pub data: &'a [u8],
+    /// 64 or 32.
+    pub bits: u32,
     pub base: u64,
     pub size: u32,
     pub entry: u32,
@@ -36,19 +38,24 @@ impl<'a> Image<'a> {
             return None;
         }
         let pe = rd32(data, 60)? as usize;
-        if data.get(pe..pe + 4)? != b"PE\0\0" || rd16(data, pe + 4)? != 0x8664 {
+        if data.get(pe..pe + 4)? != b"PE\0\0" {
             return None;
         }
         let opt = pe + 24;
-        let (base, size) = (rd(data, opt + 24).map(u64::from_le_bytes)?, rd32(data, opt + 56)?);
+        let (bits, base, dirs_at) = match (rd16(data, pe + 4)?, rd16(data, opt)?) {
+            (0x8664, 0x20b) => (64, rd(data, opt + 24).map(u64::from_le_bytes)?, opt + 112),
+            (0x14c, 0x10b) => (32, rd32(data, opt + 28)? as u64, opt + 96),
+            _ => return None,
+        };
+        let size = rd32(data, opt + 56)?;
         // Windows does not load images above 2 GB. With this, address arithmetic below cannot overflow.
-        if size > i32::MAX as u32 || base.checked_add(size as u64).is_none() {
+        if size > i32::MAX as u32 || base.checked_add(size as u64).is_none_or(|end| bits == 32 && end > 1 << 32) {
             return None;
         }
         let (n, opt_size) = (rd16(data, pe + 6)? as usize, rd16(data, pe + 20)? as usize);
-        let ndirs = (rd32(data, opt + 108)? as usize).min(16);
+        let ndirs = (rd32(data, dirs_at - 4)? as usize).min(16);
         let dirs = (0..ndirs)
-            .map(|i| Some((rd32(data, opt + 112 + 8 * i)?, rd32(data, opt + 116 + 8 * i)?)))
+            .map(|i| Some((rd32(data, dirs_at + 8 * i)?, rd32(data, dirs_at + 4 + 8 * i)?)))
             .collect::<Option<_>>()?;
         let secs = (0..n)
             .map(|i| {
@@ -64,10 +71,14 @@ impl<'a> Image<'a> {
                 })
             })
             .collect::<Option<_>>()?;
-        let mut img = Image { data, base, size, entry: rd32(data, opt + 16)?, dirs, secs, memory: false };
+        let mut img = Image { data, bits, base, size, entry: rd32(data, opt + 16)?, dirs, secs, memory: false };
         let (table, len) = img.dir(3);
-        img.memory = !img.exception_table(img.at(table), len)
-            && img.exception_table(data.get(table as usize..).unwrap_or(&[]), len);
+        let raw = |rva: u32| data.get(rva as usize..).unwrap_or(&[]);
+        img.memory = if bits == 64 {
+            !img.exception_table(img.at(table), len) && img.exception_table(raw(table), len)
+        } else {
+            !img.import_table(|rva| img.at(rva)) && img.import_table(raw)
+        };
         if img.memory {
             for s in &mut img.secs {
                 (s.raw, s.rsize) = (s.va, s.vsize.max(s.rsize));
@@ -88,6 +99,12 @@ impl<'a> Image<'a> {
                 ok
             })
     }
+    /// Whether the import table, read with `at`, starts with the name of a DLL. x86 programs have no exception table.
+    fn import_table(&self, at: impl Fn(u32) -> &'a [u8]) -> bool {
+        let name = rd32(at(self.dir(1).0), 12).map_or(&[][..], &at);
+        let len = name.iter().take_while(|c| c.is_ascii_graphic()).count();
+        self.dir(1).0 != 0 && len > 4 && name.get(len) == Some(&0)
+    }
     pub fn section(&self, rva: u32) -> Option<&Section> {
         self.secs.iter().find(|s| rva >= s.va && rva - s.va < s.vsize.max(s.rsize))
     }
@@ -104,13 +121,21 @@ impl<'a> Image<'a> {
             .unwrap_or(&[])
     }
     pub fn decoder(&self, rva: u32) -> Decoder<'a> {
-        Decoder::with_ip(64, self.at(rva), self.base.wrapping_add(rva as u64), DecoderOptions::NONE)
+        Decoder::with_ip(self.bits, self.at(rva), self.base.wrapping_add(rva as u64), DecoderOptions::NONE)
     }
     pub fn exec(&self, rva: u32) -> bool {
         self.section(rva).is_some_and(|s| s.exec)
     }
     pub fn rva(&self, va: u64) -> Option<u32> {
         va.checked_sub(self.base).filter(|r| *r < self.size as u64).map(|r| r as u32)
+    }
+    /// The full-size pointer at offset `o` of `d`, relative to the image base.
+    pub fn pointer(&self, d: &[u8], o: usize) -> Option<u32> {
+        self.rva(if self.bits == 64 { u64::from_le_bytes(rd(d, o)?) } else { rd32(d, o)? as u64 })
+    }
+    /// Size of a pointer in bytes.
+    pub fn width(&self) -> u32 {
+        self.bits / 8
     }
     pub fn dir(&self, i: usize) -> (u32, u32) {
         self.dirs.get(i).copied().unwrap_or((0, 0))

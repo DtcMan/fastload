@@ -141,6 +141,8 @@ pub fn find(img: &Image, dir: &str, kind: &str, query: &str) -> Res<Vec<(u32, St
             return Err("kind must be bytes, value, text, string or import".into());
         };
         let needle = query.to_ascii_lowercase();
+        // Numbers have the size of the program's registers: -1 is 0xffffffff in x86 code.
+        let mask = if img.bits == 32 { u32::MAX as u64 } else { u64::MAX };
         load(dir, "heads.bin")?
             .par_chunks(1 << 12)
             .enumerate()
@@ -158,9 +160,9 @@ pub fn find(img: &Image, dir: &str, kind: &str, query: &str) -> Res<Vec<(u32, St
                         let hit = match value {
                             Some(n) => (0..i.op_count()).any(|k| match i.op_kind(k) {
                                 OpKind::Memory => {
-                                    i.memory_displacement64() == n && (n != 0 || i.memory_displ_size() != 0)
+                                    (i.memory_displacement64() ^ n) & mask == 0 && (n != 0 || i.memory_displ_size() != 0)
                                 }
-                                OpKind::NearBranch64 | OpKind::Register => false,
+                                OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::Register => false,
                                 OpKind::Immediate8
                                 | OpKind::Immediate16
                                 | OpKind::Immediate32
@@ -168,7 +170,7 @@ pub fn find(img: &Image, dir: &str, kind: &str, query: &str) -> Res<Vec<(u32, St
                                 | OpKind::Immediate8to16
                                 | OpKind::Immediate8to32
                                 | OpKind::Immediate8to64
-                                | OpKind::Immediate32to64 => i.immediate(k) == n,
+                                | OpKind::Immediate32to64 => (i.immediate(k) ^ n) & mask == 0,
                                 _ => false,
                             }),
                             None => {
@@ -202,6 +204,8 @@ struct Func {
 fn fingerprints(img: &Image, dir: &str) -> Res<Vec<Func>> {
     let (f, heads, strs) = (load(dir, "funcs.bin")?, load(dir, "heads.bin")?, load(dir, "strings.bin")?);
     let strs: HashMap<u32, u32> = strs.as_chunks().0.iter().map(|&[at, len, _]| (at, len)).collect();
+    // The address in the program that a number in x86 code stands for, as far as it can be told.
+    let address = |n: u64| img.rva(n).filter(|&t| img.bits == 32 && t >= 0x1000 && img.section(t).is_some());
     let head = |a: u32| heads.get((a / 32) as usize).is_some_and(|w| w >> (a % 32) & 1 != 0);
     Ok(f.par_chunks_exact(3)
         .filter(|f| f[0] == f[2])
@@ -215,7 +219,7 @@ fn fingerprints(img: &Image, dir: &str) -> Res<Vec<Func>> {
                 for k in 0..i.op_count() {
                     match i.op_kind(k) {
                         OpKind::Register => i.op_register(k).hash(&mut h),
-                        OpKind::NearBranch64 => {
+                        OpKind::NearBranch64 | OpKind::NearBranch32 => {
                             let t = i.near_branch_target().wrapping_sub(img.base) as u32;
                             if i.flow_control() == FlowControl::Call {
                                 out.calls.push(t);
@@ -231,12 +235,20 @@ fn fingerprints(img: &Image, dir: &str) -> Res<Vec<Func>> {
                         }
                         OpKind::Memory => {
                             (i.memory_base(), i.memory_index(), i.memory_index_scale()).hash(&mut h);
+                            let known = address(i.memory_displacement64()).is_some();
                             // Large displacements from a register are image offsets, which move.
-                            if (i.memory_displacement64() as i64).unsigned_abs() < 0x10_0000 {
+                            if !known && (i.memory_displacement64() as i64).unsigned_abs() < 0x10_0000 {
                                 i.memory_displacement64().hash(&mut h);
                             }
                         }
-                        _ => i.immediate(k).hash(&mut h),
+                        _ => match address(i.immediate(k)) {
+                            Some(t) => {
+                                if let Some(&n) = strs.get(&t) {
+                                    img.at(t).get(..n as usize).hash(&mut h);
+                                }
+                            }
+                            None => i.immediate(k).hash(&mut h),
+                        },
                     }
                 }
             }

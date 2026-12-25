@@ -20,12 +20,17 @@ fn folder(name: &str) -> PathBuf {
 }
 
 fn system_file(name: &str) -> String {
-    format!("{}\\System32\\{name}", std::env::var("SystemRoot").unwrap())
+    format!("{}\\{name}", std::env::var("SystemRoot").unwrap())
 }
 
 #[test]
 fn analyzes_searches_and_matches() {
-    let (dir, dll) = (folder("analyze"), system_file("version.dll"));
+    analyzes("x64", "System32", "48 8b ??");
+    analyzes("x86", "SysWOW64", "8b ff 55 ??");
+}
+
+fn analyzes(name: &str, system: &str, bytes: &str) {
+    let (dir, dll) = (folder(&format!("analyze {name}")), system_file(&format!("{system}\\version.dll")));
     let out = dir.to_str().unwrap();
     assert!(lines(&fastload(&[&dll, out]))[1].starts_with("functions "));
     let size = |f: &str| std::fs::metadata(dir.join(f)).unwrap().len();
@@ -36,7 +41,7 @@ fn analyzes_searches_and_matches() {
 
     let calls = lines(&fastload(&["find", &dll, out, "text", "call"]));
     assert!(!calls.is_empty());
-    assert!(!lines(&fastload(&["find", &dll, out, "bytes", "48 8b ??"])).is_empty());
+    assert!(!lines(&fastload(&["find", &dll, out, "bytes", bytes])).is_empty());
     assert!(!lines(&fastload(&["find", &dll, out, "value", "0x20"])).is_empty());
 
     // Uses of an import, also through a jump to it, come with its name.
@@ -63,7 +68,7 @@ fn finds_uses_of_a_string() {
 
 #[test]
 fn bad_input_is_an_error_not_a_crash() {
-    let (dir, dll) = (folder("bad"), system_file("version.dll"));
+    let (dir, dll) = (folder("bad"), system_file("System32\\version.dll"));
     let path = |n: &str| dir.join(n).to_str().unwrap().to_string();
     std::fs::write(path("empty"), "").unwrap();
     std::fs::write(path("text"), "not a program").unwrap();
@@ -102,7 +107,12 @@ fn bad_input_is_an_error_not_a_crash() {
 /// A raw memory dump has every section at its address. It gives the same results as the file it was loaded from.
 #[test]
 fn reads_raw_memory_dumps() {
-    let (dir, dll) = (folder("dump"), system_file("version.dll"));
+    reads_dump("x64", "System32");
+    reads_dump("x86", "SysWOW64");
+}
+
+fn reads_dump(name: &str, system: &str) {
+    let (dir, dll) = (folder(&format!("dump {name}")), system_file(&format!("{system}\\version.dll")));
     let file = std::fs::read(&dll).unwrap();
     let u32_at = |o: usize| u32::from_le_bytes(file[o..o + 4].try_into().unwrap()) as usize;
     let pe = u32_at(60);

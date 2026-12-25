@@ -1,7 +1,8 @@
 //! Follows the code itself: instructions, functions, references and jump tables.
 use crate::pe::{Image, rd16, rd32};
 use crate::tables::{Range, eh_functions, exports, guard_table, pdata, relocs, scan_pointers};
-use iced_x86::{Code, FlowControl, Instruction, Mnemonic, OpKind, Register};
+use crate::x86;
+use iced_x86::{Code, Decoder, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -37,6 +38,8 @@ pub enum Kind {
     Pointer,
 }
 pub type Xref = (u32, u32, Kind);
+/// Jump tables by their jump: where the table is, and its targets.
+pub type Tables<'a> = HashMap<u32, (u32, &'a [u32])>;
 
 #[derive(Default)]
 struct Out {
@@ -59,22 +62,61 @@ impl Out {
 }
 
 /// True if execution never continues behind `i`.
-fn ends_flow(i: &Instruction) -> bool {
+pub fn ends_flow(i: &Instruction) -> bool {
     use FlowControl::*;
     matches!(i.flow_control(), Return | UnconditionalBranch | IndirectBranch | Exception)
 }
 
-struct Ctx<'a> {
-    img: &'a Image<'a>,
+pub struct Ctx<'a> {
+    pub img: &'a Image<'a>,
     ranges: &'a [Range],
-    heads: &'a Bits,
-    starts: &'a Bits,
+    pub heads: &'a Bits,
+    pub starts: &'a Bits,
+    /// x86: where the file has a base relocation, if it has any. That is how addresses in code are told from numbers.
+    pub relocated: Option<Bits>,
+    /// x86: relocations that belong to an instruction or a jump table.
+    pub used: Bits,
+}
+
+/// The target of a near branch, as in `call function`.
+fn is_near(i: &Instruction) -> bool {
+    matches!(i.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32)
 }
 
 impl Ctx<'_> {
     fn range(&self, rva: u32) -> Option<&Range> {
         let r = &self.ranges[self.ranges.partition_point(|r| r.start <= rva).checked_sub(1)?];
         (rva < r.end).then_some(r)
+    }
+
+    /// The address in memory that an instruction works with.
+    fn memory_address(&self, dec: &Decoder, ins: &Instruction, ip: u32) -> Option<u32> {
+        if self.img.bits == 64 {
+            return self.img.rva(ins.ip_rel_memory_address()).filter(|_| ins.is_ip_rel_memory_operand());
+        }
+        let at = dec.get_constant_offsets(ins);
+        (at.displacement_size() == 4 && !matches!(ins.memory_segment(), Register::FS | Register::GS))
+            .then(|| self.full_address(ip + at.displacement_offset() as u32, ins.memory_displacement32()))?
+    }
+
+    /// On x86, the address that an instruction holds as a number, as in `push string`.
+    fn immediate_address(&self, dec: &Decoder, ins: &Instruction, ip: u32) -> Option<u32> {
+        if self.img.bits == 64 {
+            return None;
+        }
+        let at = dec.get_constant_offsets(ins);
+        (at.immediate_size() == 4 && !is_near(ins))
+            .then(|| self.full_address(ip + at.immediate_offset() as u32, ins.immediate32()))?
+    }
+
+    /// `value`, found at `at` in an instruction, as an address.
+    fn full_address(&self, at: u32, value: u32) -> Option<u32> {
+        let rva = self.img.rva(value as u64)?;
+        if let Some(r) = &self.relocated {
+            self.used.set(at);
+            return r.get(at).then_some(rva);
+        }
+        self.img.section(rva).map(|_| rva)
     }
 
     /// Follow all flow from `seed`. Which instructions end up claimed is a reachability closure,
@@ -93,16 +135,18 @@ impl Ctx<'_> {
                     break;
                 }
                 dec.decode_out(&mut ins);
-                if ins.is_invalid() {
+                if ins.is_invalid() || !self.fits_relocations(&dec, &ins, ip) {
                     out.bad.push(ip);
                     break;
                 }
-                if !self.heads.set(ip) {
+                // x86 compilers put int3 behind calls that do not return. It is no part of the function.
+                if img.bits == 32 && ins.code() == Code::Int3 && ip != from || !self.heads.set(ip) {
                     break;
                 }
-                if ins.is_ip_rel_memory_operand()
-                    && let Some(t) = img.rva(ins.ip_rel_memory_address())
-                {
+                if let Some(t) = self.immediate_address(&dec, &ins, ip) {
+                    out.xrefs.push((ip, t, Kind::Offset));
+                }
+                if let Some(t) = self.memory_address(&dec, &ins, ip) {
                     let kind = match (ins.mnemonic(), ins.op0_kind()) {
                         (Mnemonic::Lea, _) => Kind::Offset,
                         (
@@ -114,12 +158,11 @@ impl Ctx<'_> {
                     };
                     out.xrefs.push((ip, t, kind));
                 }
-                let near = matches!(ins.op0_kind(), OpKind::NearBranch64)
-                    .then(|| img.rva(ins.near_branch_target()))
-                    .flatten();
+                let near = is_near(&ins).then(|| img.rva(ins.near_branch_target())).flatten();
                 match ins.flow_control() {
                     FlowControl::Call => {
-                        if let Some(t) = near {
+                        // A call of the next instruction only gets its address.
+                        if let Some(t) = near.filter(|_| ins.near_branch_target() != ins.next_ip()) {
                             out.xrefs.push((ip, t, Kind::Call));
                             if img.exec(t) {
                                 out.calls.push(t);
@@ -140,7 +183,9 @@ impl Ctx<'_> {
                         break;
                     }
                     FlowControl::IndirectBranch => {
-                        if ins.op0_kind() == OpKind::Register {
+                        if ins.op0_kind() == OpKind::Register
+                            || img.bits == 32 && ins.memory_index_scale() == 4 && ins.memory_index() != Register::None
+                        {
                             out.ijmps.push(ip);
                         }
                         break;
@@ -159,19 +204,36 @@ impl Ctx<'_> {
         }
     }
 
-    fn plausible(&self, rva: u32) -> bool {
+    pub fn plausible(&self, rva: u32) -> bool {
         self.flow_end(rva).is_some()
     }
 
+    /// Whether the relocations fit this x86 instruction: they can only be where it holds an address.
+    fn fits_relocations(&self, dec: &Decoder, i: &Instruction, ip: u32) -> bool {
+        let Some(r) = &self.relocated else { return true };
+        let at = dec.get_constant_offsets(i);
+        !(0..i.len()).any(|k| {
+            r.get(ip + k as u32)
+                && !(at.has_displacement() && k == at.displacement_offset())
+                && !(at.has_immediate() && k == at.immediate_offset())
+        })
+    }
+
     /// Where straight-line decoding from `rva` reaches the end of a flow; None if it hits garbage first.
-    fn flow_end(&self, rva: u32) -> Option<u32> {
-        for i in self.img.decoder(rva).into_iter().take(4096) {
+    pub fn flow_end(&self, rva: u32) -> Option<u32> {
+        let mut dec = self.img.decoder(rva);
+        for _ in 0..4096 {
+            if !dec.can_decode() {
+                break;
+            }
+            let i = dec.decode();
             // 00 00 decodes as an instruction, but is data.
             if i.is_invalid()
+                || !self.fits_relocations(&dec, &i, (i.ip() - self.img.base) as u32)
                 || i.code() == Code::Add_rm8_r8
                     && i.len() == 2
                     && i.op0_kind() == OpKind::Memory
-                    && i.memory_base() == Register::RAX
+                    && matches!(i.memory_base(), Register::RAX | Register::EAX)
             {
                 return None;
             }
@@ -189,9 +251,8 @@ impl Ctx<'_> {
             && code.find(|i| i.flow_control() != FlowControl::Next).is_some_and(|i| i.mnemonic() == Mnemonic::Ret)
     }
 
-    /// Recognise `jmp reg` through a table of offsets: target = base + table[index].
-    /// Returns the table, its targets, and the entry width if the table size is a guess, else 0.
-    fn jump_table(&self, jmp: u32) -> Option<(u32, Vec<u32>, usize)> {
+    /// The instructions that run before the one at `jmp`, last one first.
+    pub fn before(&self, jmp: u32) -> Vec<Instruction> {
         let img = self.img;
         let decode = |rva: u32| img.decoder(rva).decode();
         let lo = self.range(jmp).map_or(0, |r| r.start).max(jmp.saturating_sub(512));
@@ -206,16 +267,18 @@ impl Ctx<'_> {
                 .filter(|i| !ends_flow(i));
             // Nothing falls through to here: continue from the branch that jumps here, which usually holds the bound check.
             let Some(i) = before.or_else(|| {
-                let r = self.range(jmp)?;
-                (r.start.max(at.saturating_sub(0x8000))..r.end.min(at.saturating_add(0x8000)))
+                let (start, end) = match self.range(jmp) {
+                    Some(r) => (r.start, r.end),
+                    None if img.bits == 32 => (0, img.size),
+                    None => return None,
+                };
+                (start.max(at.saturating_sub(0x8000))..end.min(at.saturating_add(0x8000)))
                     .filter(|&a| {
                         self.heads.get(a)
                             && matches!(img.at(a).first(), Some(0x70..=0x7f | 0x0f | 0xe9 | 0xeb))
                     })
                     .map(decode)
-                    .find(|i| {
-                        i.op0_kind() == OpKind::NearBranch64 && i.near_branch_target() == img.base + at as u64
-                    })
+                    .find(|i| is_near(i) && i.near_branch_target() == img.base + at as u64)
             }) else {
                 break;
             };
@@ -225,7 +288,17 @@ impl Ctx<'_> {
             }
             prev.push(i);
         }
-        let target = decode(jmp).op0_register();
+        prev
+    }
+
+    /// Recognise `jmp reg` through a table of offsets: target = base + table[index].
+    /// Returns the table, its targets, and the entry width if the table size is a guess, else 0.
+    fn jump_table(&self, jmp: u32) -> Option<(u32, Vec<u32>, usize)> {
+        if self.img.bits == 32 {
+            return self.jump_table32(jmp);
+        }
+        let (img, prev) = (self.img, self.before(jmp));
+        let target = img.decoder(jmp).decode().op0_register();
         let sets = |i: &Instruction, r: Register| {
             i.op_count() > 0
                 && i.op0_kind() == OpKind::Register
@@ -323,7 +396,7 @@ impl Ctx<'_> {
     }
 
     /// End of a function that has no exception-table entry: last byte reachable without leaving it.
-    fn leaf_end(&self, start: u32, tables: &HashMap<u32, (u32, &[u32])>) -> u32 {
+    fn leaf_end(&self, start: u32, tables: &Tables) -> u32 {
         let (img, mut seen, mut stack, mut spans) = (self.img, HashSet::new(), vec![start], vec![]);
         while let Some(from) = stack.pop() {
             if !img.exec(from)
@@ -387,8 +460,19 @@ pub fn analyze(img: &Image) -> Analysis {
     ranges.par_iter().filter(|r| r.root == r.start).for_each(|r| {
         starts.set(r.start);
     });
-    let cx = Ctx { img, ranges: &ranges, heads: &heads, starts: &starts };
+    let relocated = (img.bits == 32 && !relocs(img).is_empty()).then(|| {
+        let bits = Bits::new(img.size);
+        rel.iter().for_each(|r| {
+            bits.set(r.0);
+        });
+        bits
+    });
+    let used = Bits::new(if img.bits == 32 { img.size } else { 0 });
+    let cx = Ctx { img, ranges: &ranges, heads: &heads, starts: &starts, relocated, used };
     let mut extra: Vec<u32> = exports(img);
+    if img.bits == 32 {
+        extra.retain(|&t| cx.plausible(t)); // variables can be in the code section too
+    }
     let eh = eh_functions(img);
     lap("exception handlers", eh.len());
     let mut tables_of_code = guard_table(img);
@@ -399,13 +483,27 @@ pub fn analyze(img: &Image) -> Analysis {
         extra.push(img.entry);
     }
     // A relocated pointer to code outside every known function is a leaf function (vtable slot, callback).
-    extra.par_extend(rel.par_iter().map(|r| r.1).filter(|&t| img.exec(t) && cx.range(t).is_none()));
+    // On x86, pointers can also lead to handlers and cases inside of functions, so they wait for the rest.
+    if img.bits == 64 {
+        extra.par_extend(rel.par_iter().map(|r| r.1).filter(|&t| img.exec(t) && cx.range(t).is_none()));
+    }
     let mut frontier: Vec<u32> = ranges.iter().map(|r| r.start).collect();
     frontier.extend(tables_of_code.iter().map(|x| x.1));
     frontier.append(&mut extra.clone());
     let (mut all, mut tables, mut unresolved) = (Out::default(), vec![], vec![]);
     let mut funcs;
     let mut ends = HashMap::new();
+    // Only for x86: ways through the code by exceptions, the places they lead to, places inside of functions that
+    // something jumps to, data between the code, functions found by pointers and by calls, and those that are a guess.
+    let mut edges = x86::Edges::new();
+    let of_x86 = || Bits::new(if img.bits == 32 { img.size } else { 0 });
+    let (labels, inside, data, pointed, called) = (of_x86(), of_x86(), of_x86(), of_x86(), of_x86());
+    let mut guesses: HashSet<u32> = HashSet::new();
+    if img.bits == 32 {
+        x86::all_cpp_handlers(img).iter().for_each(|&t| {
+            labels.set(t);
+        });
+    }
     loop {
         while !frontier.is_empty() {
             let mut o = frontier
@@ -417,6 +515,11 @@ pub fn analyze(img: &Image) -> Analysis {
                 .reduce(Out::default, Out::join);
             extra.par_extend(o.calls.par_iter().copied().filter(|&c| cx.range(c).is_none()));
             frontier = o.calls.par_iter().copied().filter(|&c| !heads.get(c)).collect();
+            if img.bits == 32 {
+                o.calls.par_iter().for_each(|&c| {
+                    called.set(c);
+                });
+            }
             o.calls.clear();
             let found: Vec<_> = o.ijmps.par_iter().map(|&j| (j, cx.jump_table(j))).collect();
             o.ijmps.clear();
@@ -438,16 +541,55 @@ pub fn analyze(img: &Image) -> Analysis {
                     targets.truncate(((next - table) as usize / guess).max(1));
                 }
                 o.xrefs.extend(targets.iter().map(|&t| (j, t, Kind::Table)));
+                if img.bits == 32 {
+                    (0..targets.len() as u32).for_each(|i| {
+                        cx.used.set(table + 4 * i);
+                    });
+                }
                 frontier.extend(targets.iter().copied().filter(|&t| !heads.get(t)));
                 tables.push((j, table, targets));
             }
             // Code whose address is taken, or that a function jumps out to, starts a function just like a call target.
             // Done after jump tables are known, because their addresses are taken in the same way.
             let known: HashSet<u32> = tables.iter().map(|t: &(u32, u32, Vec<u32>)| t.1).collect();
+            if img.bits == 32 {
+                let calls: HashSet<u32> = extra.iter().copied().collect();
+                let mut jumps = vec![]; // a function that is just a jump leads to another one
+                for (from, to, kind) in o.xrefs.iter().filter(|x| !known.contains(&x.1)) {
+                    match kind {
+                        Kind::Offset => {
+                            if let Some(targets) = x86::handlers(img, *to) {
+                                for &t in &targets {
+                                    labels.set(t);
+                                    cx.first_steps(t).filter(|&t| t < img.size).for_each(|t| {
+                                        labels.set(t);
+                                    });
+                                }
+                                frontier.extend(targets.iter().copied().filter(|&t| !heads.get(t)));
+                                edges.insert(*from, targets);
+                            }
+                        }
+                        Kind::Jump if img.exec(*to) && calls.contains(from) => jumps.push(*to),
+                        Kind::Jump if img.exec(*to) && !cx.jumps_away(*from, *to) => {
+                            inside.set(*to);
+                        }
+                        Kind::Read | Kind::Write => {
+                            data.set(*to);
+                        }
+                        _ => {}
+                    }
+                }
+                frontier.extend(jumps.iter().copied().filter(|&t| !heads.get(t)));
+                extra.extend(jumps);
+            }
             let taken: Vec<u32> = o
                 .xrefs
                 .par_iter()
                 .filter(|x| match x.2 {
+                    Kind::Offset if img.bits == 32 => {
+                        !known.contains(&x.1) && !labels.get(x.1) && !data.get(x.1) && cx.is_function(x.1)
+                    }
+                    Kind::Jump if img.bits == 32 => img.exec(x.1) && cx.jumps_away(x.0, x.1),
                     Kind::Offset => {
                         img.exec(x.1) && cx.range(x.1).is_none() && !known.contains(&x.1) && cx.plausible(x.1)
                     }
@@ -468,35 +610,80 @@ pub fn analyze(img: &Image) -> Analysis {
             all = all.join(o);
             lap("round done, next frontier", frontier.len());
         }
+        if img.bits == 32 {
+            // Pointers in data, first those that cannot be to a handler or a case of a switch: the functions they lead
+            // to show which of the others are.
+            for sure in [true, false] {
+                let found: Vec<u32> = rel
+                    .par_iter()
+                    .filter(|r| {
+                        !cx.used.get(r.0)
+                            && !(labels.get(r.1) || inside.get(r.1) || data.get(r.1) || pointed.get(r.1))
+                            && !(sure && (x86::in_scope_table(img, r.0) || img.exec(r.0) && !cx.is_clear_start(r.1)))
+                            && cx.is_function(r.1)
+                    })
+                    .map(|r| r.1)
+                    .collect();
+                frontier.extend(found.into_iter().filter(|&t| pointed.set(t)));
+                if !frontier.is_empty() {
+                    break;
+                }
+            }
+            lap("pointers to functions", frontier.len());
+            if !frontier.is_empty() {
+                extra.extend(&frontier);
+                continue;
+            }
+            let cases: HashSet<u32> = tables.iter().flat_map(|t| t.2.iter().copied()).collect();
+            extra.retain(|&t| called.get(t) || !pointed.get(t) || !cases.contains(&t));
+            extra.retain(|&t| !labels.get(t)); // a function calls its own `__finally` blocks
+            extra.retain(|t| !guesses.contains(t) || !inside.get(*t) && !cx.flows_into(*t));
+        }
         extra.par_sort_unstable();
         extra.dedup();
         extra.retain(|&s| heads.get(s) && cx.range(s).is_none());
         extra.iter().for_each(|&s| {
             starts.set(s);
         });
-        funcs = ranges.clone();
-        let by_jump: HashMap<u32, (u32, &[u32])> = tables.iter().map(|t| (t.0, (t.1, &t.2[..]))).collect();
-        let new: Vec<_> = extra
-            .par_iter()
-            .filter(|s| !ends.contains_key(*s))
-            .map(|&s| (s, cx.leaf_end(s, &by_jump)))
-            .collect();
-        ends.extend(new);
-        funcs.extend(extra.iter().map(|&s| Range { start: s, end: ends[&s], root: s }));
-        funcs.par_sort_unstable_by_key(|r| r.start);
+        let by_jump: Tables = tables.iter().map(|t| (t.0, (t.1, &t.2[..]))).collect();
+        funcs = if img.bits == 32 {
+            cx.functions32(&extra, &by_jump, &edges)
+        } else {
+            let new: Vec<_> = extra
+                .par_iter()
+                .filter(|s| !ends.contains_key(*s))
+                .map(|&s| (s, cx.leaf_end(s, &by_jump)))
+                .collect();
+            ends.extend(new);
+            let leaves = extra.iter().map(|&s| Range { start: s, end: ends[&s], root: s });
+            ranges.iter().copied().chain(leaves).collect()
+        };
+        funcs.par_sort_unstable_by_key(|r| (r.start, r.root));
         // Adjacent ranges of one function are one chunk.
         funcs.dedup_by(|b, a| {
-            a.root == b.root && a.end == b.start && {
+            a.root == b.root && b.root != b.start && a.end == b.start && {
                 a.end = b.end;
                 true
             }
         });
-        let table_at: HashSet<u32> = tables.iter().map(|t| t.1).collect();
+        let table_at: HashMap<u32, u32> = tables.iter().map(|t| (t.1, t.1 + 4 * t.2.len() as u32)).collect();
         // Code nothing refers to: whatever decodes cleanly right behind the padding after a function.
-        frontier = funcs
+        let mut blocks = funcs.clone();
+        if img.bits == 32 {
+            // Also in front of the first function of a section, and behind the last.
+            for s in img.secs.iter().filter(|s| s.exec) {
+                let ends = [s.va, s.va + s.vsize.max(s.rsize)];
+                blocks.extend(ends.map(|a| Range { start: a, end: a, root: a }));
+            }
+            blocks.par_sort_unstable_by_key(|r| (r.start, r.end));
+        }
+        frontier = blocks
             .par_windows(2)
             .flat_map_iter(|w| {
                 let (mut at, to, mut found) = (w[0].end, w[1].start, vec![]);
+                if img.bits == 32 {
+                    return cx.unreferenced(at, to, &table_at, &data);
+                }
                 // Walk the whole gap at once: each piece runs to the end of its straight-line flow.
                 while at < to && to - at <= 0x10000 {
                     at += img
@@ -510,7 +697,7 @@ pub fn analyze(img: &Image) -> Analysis {
                         || !img.exec(at)
                         || heads.get(at)
                         || cx.range(at).is_some()
-                        || table_at.contains(&at)
+                        || table_at.contains_key(&at)
                     {
                         break;
                     }
@@ -526,10 +713,11 @@ pub fn analyze(img: &Image) -> Analysis {
             break;
         }
         extra.extend(&frontier);
+        guesses.extend(&frontier);
     }
     lap("function ranges", funcs.len());
     all.xrefs.extend(tables_of_code.iter().map(|&(a, t)| (a, t, Kind::Pointer)));
-    all.xrefs.par_extend(rel.par_iter().map(|&(a, t)| (a, t, Kind::Pointer)));
+    all.xrefs.par_extend(rel.par_iter().filter(|r| img.bits == 64 || !cx.used.get(r.0)).map(|&(a, t)| (a, t, Kind::Pointer)));
     all.xrefs.par_sort_unstable();
     all.xrefs.dedup();
     tables.sort_unstable();
