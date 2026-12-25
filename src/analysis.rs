@@ -259,7 +259,15 @@ impl Ctx<'_> {
     pub fn before(&self, jmp: u32) -> Vec<Instruction> {
         let img = self.img;
         let decode = |rva: u32| img.decoder(rva).decode();
-        let lo = self.range(jmp).map_or(0, |r| r.start).max(jmp.saturating_sub(512));
+        // Also through the parts in front that belong to the same function: a bound check can be in another part.
+        let mut first = self.range(jmp);
+        while let Some(r) = first
+            && let Some(part) =
+                self.range(r.start.wrapping_sub(1)).filter(|p| p.root == r.root && p.end == r.start)
+        {
+            first = Some(part);
+        }
+        let lo = first.map_or(0, |r| r.start).max(jmp.saturating_sub(512));
         // Walk back only over instructions that end exactly where the next one starts, and not past the end of another flow.
         let (mut prev, mut at) = (Vec::<Instruction>::new(), jmp);
         while prev.len() < 64 {
@@ -268,7 +276,7 @@ impl Ctx<'_> {
                 .filter(|&a| self.heads.get(a))
                 .map(decode)
                 .find(|i| i.next_ip() == img.base + at as u64)
-                .filter(|i| !ends_flow(i));
+                .filter(|i| !ends_flow(i) && i.code() != Code::Int3);
             // Nothing falls through to here: continue from the branch that jumps here, which usually holds the bound check.
             let Some(i) = before.or_else(|| {
                 let (start, end) = match self.range(jmp) {
@@ -340,17 +348,15 @@ impl Ctx<'_> {
         let l = &prev[load];
         let width = l.memory_index_scale() as usize;
         // MSVC keeps the image base in a register for the whole function; every target is validated below.
-        let far_image_base = || {
-            (l.memory_base() == base_reg
-                && l.memory_displacement64() >= 0x1000
-                && !prev.iter().any(|i| sets(i, base_reg)))
-            .then_some(0)
+        let far_image_base = |r: Register, after: usize| {
+            (l.memory_displacement64() >= 0x1000 && !prev[after..].iter().any(|i| sets(i, r))).then_some(0)
         };
-        let base = lea_of(base_reg, add + 1).or_else(far_image_base)?;
-        let table_base = if l.memory_base() == base_reg { base } else { lea_of(l.memory_base(), load + 1)? };
+        let base_in = |r: Register, after: usize| lea_of(r, after).or_else(|| far_image_base(r, after));
+        let base = base_in(base_reg, add + 1)?;
+        let table_base = if l.memory_base() == base_reg { base } else { base_in(l.memory_base(), load + 1)? };
         let table = table_base.wrapping_add(l.memory_displacement64() as u32);
         // Nearest bound check: cmp x, N followed by ja/jae.
-        let bound = prev.windows(2).skip(load).find_map(|w| {
+        let bound = prev.windows(2).enumerate().skip(load).find_map(|(at, w)| {
             let n = match w[0].mnemonic() {
                 Mnemonic::Ja | Mnemonic::Jbe => 1,
                 Mnemonic::Jae | Mnemonic::Jb => 0,
@@ -359,26 +365,30 @@ impl Ctx<'_> {
             (w[1].mnemonic() == Mnemonic::Cmp
                 && w[1].op1_kind() != OpKind::Register
                 && w[1].op1_kind() != OpKind::Memory)
-                .then(|| w[1].immediate(1).wrapping_add(n))
+                .then(|| (at, w[1].immediate(1).wrapping_add(n)))
         });
         // A byte lookup in front of the table: the table size is the largest looked-up value + 1.
         let index = l.memory_index().full_register();
-        let bytes = prev[load + 1..].iter().find(|i| sets(i, index)).filter(|i| {
+        let bytes = prev[load + 1..].iter().position(|i| sets(i, index)).map(|p| load + 1 + p).filter(|&p| {
+            let i = &prev[p];
             i.mnemonic() == Mnemonic::Movzx
                 && i.op1_kind() == OpKind::Memory
                 && i.memory_size().size() == 1
                 && i.memory_index_scale() == 1
-                && i.memory_base() == base_reg
                 && i.memory_index() != Register::None
+                && [i.memory_base(), i.memory_index()].contains(&l.memory_base())
         });
+        // A check behind the lookup is of the value that was looked up, which then is an index like any other.
+        let bytes = bytes
+            .filter(|&p| bound.is_none_or(|(at, _)| at > p))
+            .map(|p| table_base.wrapping_add(prev[p].memory_displacement64() as u32));
+        let bound = bound.map(|b| b.1);
         let n = match (bytes, bound) {
-            (Some(b), Some(n)) => img
-                .at(base.wrapping_add(b.memory_displacement64() as u32))
-                .get(..n as usize)?
-                .iter()
-                .max()
-                .map(|&m| m as u64 + 1)?,
-            (Some(_), None) => return None,
+            (Some(b), Some(n)) => img.at(b).get(..n as usize)?.iter().max().map(|&m| m as u64 + 1)?,
+            // Without a check, the lookup right behind the table shows where it ends.
+            (Some(b), None) => {
+                b.checked_sub(table).filter(|&d| d > 0 && d <= 256 * width as u32)? as u64 / width as u64
+            }
             (None, n) => n.unwrap_or(4096),
         };
         if n > 65536 {
@@ -386,16 +396,18 @@ impl Ctx<'_> {
         }
         let root = self.range(jmp).map(|r| r.root);
         let d = img.at(table);
-        let ok = |t: u32| img.exec(t) && self.range(t).map(|r| r.root) == root;
+        let known = bound.is_some() || bytes.is_some();
+        // 0 stands for a case that cannot happen.
+        let ok = |t: u32| t == 0 && known || img.exec(t) && self.range(t).map(|r| r.root) == root;
         let entry = |i: usize| if width == 2 { rd16(d, 2 * i).map(u32::from) } else { rd32(d, 4 * i) };
         let targets: Vec<u32> = (0..n as usize)
             .map_while(|i| entry(i).map(|o| base.wrapping_add(o)).filter(|&t| ok(t)))
             .collect();
         // With a known bound every entry must be valid; otherwise the pattern was misread.
-        (!targets.is_empty() && (bound.is_none() || targets.len() as u64 == n)).then_some((
+        (targets.iter().any(|&t| t != 0) && (!known || targets.len() as u64 == n)).then_some((
             table,
             targets,
-            if bound.is_some() { 0 } else { width },
+            if known { 0 } else { width },
         ))
     }
 
@@ -550,13 +562,13 @@ pub fn analyze(img: &Image) -> Analysis {
                 {
                     targets.truncate(((next - table) as usize / guess).max(1));
                 }
-                o.xrefs.extend(targets.iter().map(|&t| (j, t, Kind::Table)));
+                o.xrefs.extend(targets.iter().filter(|&&t| t != 0).map(|&t| (j, t, Kind::Table)));
                 if img.bits == 32 {
                     (0..targets.len() as u32).for_each(|i| {
                         cx.used.set(table + 4 * i);
                     });
                 }
-                frontier.extend(targets.iter().copied().filter(|&t| !heads.get(t)));
+                frontier.extend(targets.iter().copied().filter(|&t| t != 0 && !heads.get(t)));
                 tables.push((j, table, targets));
             }
             // Code whose address is taken, or that a function jumps out to, starts a function just like a call target.

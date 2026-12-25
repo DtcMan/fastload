@@ -459,3 +459,48 @@ fn reads_the_pdb_record_of_a_program() {
     d[0x40 + 27] = b'\t'; // would break pdb.tsv
     assert!(pdb::record(&image(&d)).is_none());
 }
+/// Targets of the first jump table of a program at 0x1000 that has the image base in r8.
+fn cases(parts: &[(usize, &[u8])]) -> Option<Vec<u32>> {
+    let mut d = vec![0xccu8; 0x100];
+    for (at, bytes) in parts {
+        d[*at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    let img = Image {
+        data: &d,
+        bits: 64,
+        base: 0x1_4000_0000,
+        size: 0x1100,
+        entry: 0x1000,
+        dirs: vec![],
+        secs: vec![Section { va: 0x1000, vsize: 0x100, raw: 0, rsize: 0x100, exec: true }],
+        memory: false,
+    };
+    analyze(&img).tables.first().map(|t| t.2.clone())
+}
+const LOOKUP: &[u8] = &[0x42, 0x0f, 0xb6, 0x84, 0x01, 0x8c, 0x10, 0, 0]; // movzx eax,byte [rcx+r8+0x108c]
+const JUMP: &[u8] = &[0x41, 0x8b, 0x8c, 0x80, 0x80, 0x10, 0, 0, 0x49, 0x03, 0xc8, 0xff, 0xe1]; // mov ecx,[r8+rax*4+0x1080]; add rcx,r8; jmp rcx
+#[test]
+fn table_without_a_check_and_with_an_impossible_case() {
+    let table = &[0x60, 0x10, 0, 0, 0, 0, 0, 0, 0x70, 0x10, 0, 0, 0, 2, 0, 2];
+    let parts = [(0, LOOKUP), (9, JUMP), (0x60, &[0xc3]), (0x70, &[0xc3]), (0x80, table)];
+    assert_eq!(cases(&parts), Some(vec![0x1060, 0, 0x1070]));
+}
+#[test]
+fn check_of_the_looked_up_value() {
+    let check = &[0x83, 0xf8, 0x01, 0x77, 0x52]; // cmp eax,1; ja 0x1060
+    let table = &[0x60, 0x10, 0, 0, 0x70, 0x10, 0, 0, 0, 0, 0, 0, 9, 9, 0, 1];
+    let parts = [(0, LOOKUP), (9, check), (14, JUMP), (0x60, &[0xc3]), (0x70, &[0xc3]), (0x80, table)];
+    assert_eq!(cases(&parts), Some(vec![0x1060, 0x1070]));
+}
+#[test]
+fn nothing_runs_past_int3() {
+    let parts: [(usize, &[u8]); 6] = [
+        (0, &[0x83, 0xf8, 0x01, 0x76, 0x1b, 0xeb, 0x0e]), // cmp eax,1; jbe 0x1020; jmp 0x1015
+        (0x15, &[0x83, 0xfa, 0x05, 0x77, 0x56, 0xe8, 0x41, 0, 0, 0, 0xcc]), // cmp edx,5; ja 0x1070; call 0x1060; int3
+        (0x20, JUMP),
+        (0x60, &[0xc3]),
+        (0x70, &[0xc3]),
+        (0x80, &[0x60, 0x10, 0, 0, 0x70, 0x10, 0, 0]),
+    ];
+    assert_eq!(cases(&parts), Some(vec![0x1060, 0x1070]));
+}

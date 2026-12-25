@@ -25,7 +25,7 @@ So these files are ready to work with about 12 and 50 times sooner.
 
 Compared with IDA's finished analysis, fastload found 2819 of 2820 functions in the first file and 7146 of 7357 in the
 second. Nearly all of the missing ones are stubs of 14 to 17 bytes that are only reached by a jump. It also lists 211
-and 56 functions that IDA does not; these were not checked one by one.
+and 20 functions that IDA does not; these were not checked one by one.
 
 In 14 32-bit files it found 34,430 of the 34,627 functions IDA lists, and 1,122 that IDA does not. These
 programs have no table of their functions, so fastload finds them by following the code. 0.03% of IDA's instructions are
@@ -112,7 +112,7 @@ The `.bin` files are little-endian 32-bit numbers. All addresses are relative to
 | `funcs.bin` | start, end, root. A range with a different root is a separate part of the function at that root. In 32-bit files, a part that several functions share is listed for each. |
 | `heads.bin` | one bit per address, set where an instruction starts |
 | `xref_to.bin`, `xref_from.bin` | references, sorted by target |
-| `tables.bin` | jump tables: jump, table, count, then the targets |
+| `tables.bin` | jump tables: jump, table, count, then the targets, 0 for a case that cannot happen |
 | `unresolved.bin` | indirect jumps that were not understood |
 | `strings.bin` | address, length in bytes with terminator, 1 if UTF-16 |
 | `imports.tsv` | address in hex, module, ordinal if imported by number, name |
