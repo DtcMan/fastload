@@ -80,6 +80,14 @@ The Search menu has five more entries:
   then open the new version and choose the old file. Functions are paired when their code is the same apart from
   addresses, or when paired functions call them at the same place. Names you already gave are kept.
 
+## Symbols (PDB files)
+
+If the program's PDB file is next to it, or still where the program was built, its function names, types and local
+variables are loaded on their own. Only the PDB of exactly that build is used, and nothing is downloaded. IDA's own PDB
+plugin does the loading, and IDA does not respond during that time: about 19 seconds for a PDB of 90 MB.
+
+For Microsoft's own files, or a PDB somewhere else, use File > Load file > PDB file.
+
 ## Without IDA
 
 ```
@@ -101,6 +109,7 @@ The `.bin` files are little-endian 32-bit numbers. All addresses are relative to
 | `strings.bin` | address, length in bytes with terminator, 1 if UTF-16 |
 | `imports.tsv` | address in hex, module, ordinal if imported by number, name |
 | `exports.tsv`, `rtti.tsv` | address in hex, name |
+| `pdb.tsv` | PDB record of the program in hex, name of its PDB, path of the PDB if it was found |
 
 ## Build
 
@@ -113,14 +122,17 @@ copy target\release\fastload.exe ida
 ```
 
 The `ida` folder then has everything the install step needs. The tests use DLLs from your own Windows folder.
-The IDA part has a test of its own, which needs IDA 9 or newer with a license: `python tests/ida_imports.py <IDA folder>`.
+The IDA part has two tests of its own, which need IDA 9 or newer with a license: `python tests/ida_imports.py <IDA folder>`
+and `python tests/ida_pdb.py <IDA folder>`.
 
 ## Limits
 
 - Packed or encrypted code cannot be read from the file, because it is only unpacked when the program runs. For UPX, run
   `upx -d` on the file first. For other packers, open a memory dump of the running program.
 - Memory dumps can be raw copies of the loaded program or rebuilt PE files. They need intact PE headers, and raw copies
-  also need their exception table.
+  also need their exception table. Code that a packer turned into its own virtual machine stays unreadable, and some
+  imports can be missing.
+- Compressed PDB files (MSFZ) are not recognized.
 - Damaged files give an error or partial results. A file built on purpose to waste time or memory still can.
 
 ## License

@@ -1,4 +1,5 @@
 use crate::analysis::*;
+use crate::pdb;
 use crate::pe::*;
 use crate::tables::*;
 
@@ -285,4 +286,74 @@ fn survives_corrupt_headers_and_tables() {
 #[test]
 fn survives_corrupt_cpp_exception_data() {
     corrupt("msvcp_win.dll", 5);
+}
+
+/// A PDB file with nothing in it but its ID: header, directory map, directory, then stream 1.
+fn pdb_file(id: &[u8; 16]) -> Vec<u8> {
+    let mut d = vec![0; 512 * 6];
+    d[..32].copy_from_slice(b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0");
+    let mut put = |at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    put(32, 512); // page size
+    put(52, 3); // page of the directory map
+    put(512 * 3, 4); // page of the directory
+    // Two streams of 600 and 28 bytes, on pages 1 and 2, and on page 5.
+    for (i, v) in [2, 600, 28, 1, 2, 5].into_iter().enumerate() {
+        put(512 * 4 + 4 * i, v);
+    }
+    d[512 * 5 + 12..512 * 5 + 28].copy_from_slice(id);
+    d
+}
+
+#[test]
+fn reads_the_id_of_a_pdb() {
+    let good = pdb_file(b"0123456789abcdef");
+    assert_eq!(pdb::id(&good), Some(&b"0123456789abcdef"[..]));
+    for n in 0..good.len() {
+        pdb::id(&good[..n]);
+    }
+    for at in (32..56).chain(512 * 3..512 * 3 + 4).chain(512 * 4..512 * 4 + 24) {
+        let mut bad = good.clone();
+        bad[at] = 0xff;
+        pdb::id(&bad);
+    }
+}
+
+#[test]
+fn finds_only_the_right_pdb() {
+    let dir = std::env::temp_dir().join(format!("fastload pdb {}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (exe, id) = (dir.join("app.exe"), b"0123456789abcdef");
+    let name = "D:\\a build\\made up\\app-1.pdb";
+    std::fs::write(dir.join("app-1.pdb"), pdb_file(b"another ID here.")).unwrap();
+    assert_eq!(pdb::find(&exe, id, name), None);
+    std::fs::write(dir.join("app.pdb"), pdb_file(id)).unwrap();
+    assert_eq!(pdb::find(&exe, id, name), Some(dir.join("app.pdb")));
+    std::fs::write(dir.join("app-1.pdb"), pdb_file(id)).unwrap();
+    assert_eq!(pdb::find(&exe, id, name), Some(dir.join("app-1.pdb")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn reads_the_pdb_record_of_a_program() {
+    let mut d = vec![0u8; 0x100];
+    d[12] = 2; // CodeView, the second entry is what counts
+    d[28 + 12] = 2;
+    d[28 + 20] = 0x40;
+    let text = b"RSDS0123456789abcdef\x01\0\0\0C:\\my app\\a b.pdb\0";
+    d[0x40..0x40 + text.len()].copy_from_slice(text);
+    fn image(data: &[u8]) -> Image<'_> {
+        Image {
+            data,
+            base: 0x1_4000_0000,
+            size: 0x100,
+            entry: 0,
+            dirs: [vec![(0, 0); 6], vec![(0, 56)]].concat(),
+            secs: vec![Section { va: 0, vsize: 0x100, raw: 0, rsize: 0x100, exec: false }],
+            memory: false,
+        }
+    }
+    let (id, name) = pdb::record(&image(&d)).unwrap();
+    assert_eq!((id, name.as_str()), (&text[..24], "C:\\my app\\a b.pdb"));
+    d[0x40 + 27] = b'\t'; // would break pdb.tsv
+    assert!(pdb::record(&image(&d)).is_none());
 }

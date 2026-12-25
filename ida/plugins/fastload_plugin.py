@@ -25,6 +25,7 @@ import ida_nalt
 import ida_name
 import ida_netnode
 import ida_segment
+import ida_typeinf
 import ida_ua
 import ida_xref
 import idautils
@@ -36,7 +37,9 @@ EXE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
 MAX_CALLERS = 2000  # created at once; the rest of a very popular address follows in the background
 SLICE = 4096  # bytes given to IDA's analysis at a time
 READY = ord('R')  # netnode tag: functions that are complete, by address
-NAMED = 1  # netnode index: names were given. Index 0 is how far analyse_all() is.
+NAMED, SYMBOLS = 1, 2  # netnode indexes: names were given, the PDB was loaded. Index 0 is how far analyse_all() is.
+PROLOGUE = 64  # bytes at the start of a function that show IDA the size of its stack frame
+PDB_WITH_DATA = 3  # tells IDA's PDB plugin to take file and image base from the database. See pdb.hpp in the SDK.
 NAME_FLAGS = ida_name.SN_NOWARN | ida_name.SN_NOCHECK | ida_name.SN_FORCE
 SIGNATURES = ('vc64_14', 'vc64ucrt', 'vc64seh')
 
@@ -87,6 +90,11 @@ class Results:
         self.to, self.frm = col('xref_to.bin'), col('xref_from.bin')  # sorted by `to`
         self.heads = col('heads.bin')  # one bit per address: an instruction starts here
         self.strs = col('strings.bin')
+        self.pdb = ''  # path of the program's PDB file, if there is one
+        if os.path.exists(os.path.join(folder, 'pdb.tsv')):  # not in results of fastload 0.1.4 and older
+            with open(os.path.join(folder, 'pdb.tsv'), encoding='utf-8') as f:
+                self.pdb = f.read().rstrip('\n').split('\t')[-1]
+        self.loading = False  # the PDB plugin is at work
 
         # Kept in the database: how far work() is, and which functions are complete.
         self.node = ida_netnode.netnode('$ fastload progress', 0, True)
@@ -113,10 +121,20 @@ class Results:
     def stub(self, i):
         """Register the function with its bounds; the body is created when it is first visited."""
         s, e = self.base + self.start[i], self.base + self.end[i]
-        return bool(ida_funcs.get_func(s)) or (self.make_insn(self.start[i]) and ida_funcs.add_func(s, e))
+        if ida_funcs.get_func(s):
+            return True
+        if self.pdb:  # it names local variables, for which the stack frame has to be right
+            for a in range(self.start[i], min(self.start[i] + PROLOGUE, self.end[i])):
+                if self.head(a):
+                    self.make_insn(a)
+        return self.make_insn(self.start[i]) and ida_funcs.add_func(s, e)
 
     def pointer(self, ea, target):
-        if ida_bytes.get_qword(ea) == target:
+        absolute = ida_bytes.get_qword(ea) == target
+        head = ida_bytes.get_item_head(ea)
+        if self.pdb and ida_bytes.get_item_size(head) > (8 if absolute else 4):  # an array or struct known from the PDB
+            ea = head
+        elif absolute:
             ida_bytes.create_data(ea, ida_bytes.FF_QWORD | ida_bytes.FF_0OFF, 8, ida_idaapi.BADADDR)
         else:  # image-relative, as in exception and guard tables
             ida_bytes.create_data(ea, ida_bytes.FF_DWORD, 4, ida_idaapi.BADADDR)
@@ -189,7 +207,7 @@ class Results:
         Deleting and adding the function would do it too, but closes its pseudocode window and loses the user's edits.
         """
         f = ida_funcs.get_func(self.base + rva)
-        if f:
+        if f and not self.pdb:
             ida_frame.del_frame(f)
 
     def stub_callee(self, op):
@@ -212,6 +230,8 @@ class Results:
         for i, (s, r) in enumerate(zip(self.start, self.root)):
             if s == r:
                 yield self.stub(i)
+        if self.pdb and not self.node.altval(SYMBOLS):
+            yield from self.load_pdb()
         for rva, n, wide in zip(*(self.strs[i::3].tolist() for i in range(3))):
             yield ida_bytes.create_strlit(self.base + rva, n, ida_nalt.STRTYPE_C_16 if wide else ida_nalt.STRTYPE_C)
         # Functions something refers to come first, so an unused copy does not take the plain name.
@@ -223,6 +243,27 @@ class Results:
                     if u == want:
                         yield ida_funcs.apply_idasgn_to(sig, self.base + s, False)
         yield from self.exception_table()
+
+    def load_pdb(self):
+        """Names, types and local variables, by IDA's own PDB plugin."""
+        self.node.altset(SYMBOLS, 1)
+        node = ida_netnode.netnode('$ pdb', 0, True)
+        node.altset(0, self.base)
+        node.supset(0, self.pdb)
+        self.loading = True
+        try:
+            ida_loader.load_and_run_plugin('pdb', PDB_WITH_DATA)
+        finally:
+            self.loading = False
+        # Where an instruction had already made a single value, an array or struct only got its type, not its size.
+        for ea, _ in list(idautils.Names()):
+            t = ida_typeinf.tinfo_t()
+            if not ida_bytes.is_code(ida_bytes.get_flags(ea)) and ida_nalt.get_tinfo(t, ea):
+                size = t.get_size()
+                if size != ida_typeinf.BADSIZE and size > ida_bytes.get_item_size(ea):
+                    ida_bytes.del_items(ea, ida_bytes.DELIT_SIMPLE, size)
+                    ida_typeinf.apply_tinfo(ea, t, ida_typeinf.TINFO_DEFINITE)
+            yield
 
     def add_imports(self):
         """Name the imports and fill IDA's Imports window. Names the user gave are kept."""
@@ -527,7 +568,7 @@ class fastload_plugmod_t(ida_idaapi.plugmod_t):
     def tick(self):
         if not self.results:
             return -1  # closed: stops the timer. unregister_timer() can deadlock when a script closes the database.
-        if self.decompiler and self.decompiler.busy():
+        if self.results.loading or self.decompiler and self.decompiler.busy():  # IDA runs timers meanwhile
             return 50
         if not self.finished:
             # IDA's window turns it on at some point after start; it would compete for this thread.

@@ -1,0 +1,78 @@
+"""Checks that names from a PDB file arrive in IDA, with fastload.exe itself as the program. Needs IDA 9 or newer.
+
+    cargo build --release
+    copy target\\release\\fastload.exe ida
+    python tests/ida_pdb.py "C:\\Program Files\\IDA Professional 9.3"
+"""
+import os
+import shutil
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def main(ida):
+    os.environ['IDADIR'], os.environ['IDAUSR'] = ida, os.path.join(ROOT, 'ida')
+    sys.path[:0] = [os.path.join(ida, 'idalib', 'python'), os.path.join(ROOT, 'ida', 'plugins')]
+    sys.dont_write_bytecode = True
+    import idapro
+
+    folder = os.path.join(ROOT, 'target', 'ida pdb')
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    release = os.path.join(ROOT, 'target', 'release')
+    path = shutil.copy(os.path.join(release, 'fastload.exe'), os.path.join(folder, 'app.exe'))
+    shutil.copy(os.path.join(release, 'fastload.pdb'), folder)
+    # The same program, but built with another PDB: it must not get these names.
+    with open(path, 'rb') as f:
+        data = f.read()
+    other = os.path.join(folder, 'other.exe')
+    at = data.index(b'RSDS') + 4
+    with open(other, 'wb') as f:
+        f.write(data[:at] + bytes(16) + data[at + 16:])
+
+    assert idapro.open_database(path, False) == 0
+    import fastload_plugin
+    import ida_funcs
+    import ida_name
+    import ida_nalt
+    import idautils
+
+    def finish(steps=None):  # without a window, the timer that does the background work never fires
+        for i, _ in enumerate(fastload_plugin.open_results().work()):
+            if i == steps:
+                return
+
+    def named():
+        return {ea: name for ea in idautils.Functions() if 'fastload::' in (name := ida_name.get_name(ea))}
+
+    results = fastload_plugin.open_results()
+    assert os.path.samefile(results.pdb, os.path.join(folder, 'fastload.pdb'))
+    finish(len(results.start) + 1000)  # functions, PDB and some strings
+    names = named()
+    assert len(names) > 20, names
+    for s, r in zip(results.start, results.root):  # the PDB does not cost any function, except stubs that IDA knows by name
+        ea = results.base + s
+        assert s != r or ida_funcs.get_func(ea) or ida_name.get_name(ea).startswith('_guard_'), hex(ea)
+
+    # Closing in the middle and going on later does not load it again: names the user gave stay.
+    renamed = next(iter(names))
+    ida_name.set_name(renamed, 'my_name')
+    idapro.close_database(True)
+    assert idapro.open_database(path + '.i64', False) == 0
+    finish(len(results.start) + 1000)
+    assert ida_name.get_name(renamed) == 'my_name'
+    assert len(named()) == len(names) - 1
+    idapro.close_database(False)
+
+    assert idapro.open_database(other, False) == 0
+    results = fastload_plugin.open_results()
+    assert not results.pdb
+    finish(len(results.start) + 1000)
+    assert not named()
+    idapro.close_database(False)
+    print('ok')
+
+
+if __name__ == '__main__':
+    main(sys.argv[1])

@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
 mod analysis;
+mod pdb;
 mod pe;
 mod query;
 mod tables;
@@ -75,6 +76,14 @@ fn analyze(input: &str, out: &str) -> Res<()> {
     })?;
     write(dir, "unresolved.bin", |w| write_u32s(w, &a.unresolved))?;
     write(dir, "strings.bin", |w| strings.iter().try_for_each(|s| write_u32s(w, &[s.0, s.1, s.2 as u32])))?;
+    let symbols = pdb::record(&img);
+    let symbol_file = symbols.as_ref().and_then(|(id, name)| pdb::find(Path::new(input), &id[4..20], name));
+    write(dir, "pdb.tsv", |w| {
+        symbols.iter().try_for_each(|(id, name)| {
+            id.iter().try_for_each(|b| write!(w, "{b:02x}"))?;
+            writeln!(w, "\t{name}\t{}", symbol_file.as_deref().unwrap_or(Path::new("")).display())
+        })
+    })?;
     write(dir, "imports.tsv", |w| {
         imports.iter().try_for_each(|(a, module, ordinal, name)| {
             let ordinal = ordinal.map_or(String::new(), |o| o.to_string());
@@ -105,6 +114,12 @@ fn analyze(input: &str, out: &str) -> Res<()> {
         a.bad,
         t.elapsed().as_secs_f64()
     );
+    if let Some((_, name)) = &symbols {
+        match &symbol_file {
+            Some(path) => println!("symbols: {}", path.display()),
+            None => println!("symbols: {name} not found next to the file"),
+        }
+    }
     Ok(())
 }
 

@@ -12,6 +12,7 @@ import ida_idp
 import ida_loader
 import ida_nalt
 import ida_name
+import ida_netnode
 import ida_segment
 import ida_segregs
 import ida_typeinf
@@ -120,6 +121,17 @@ def name_security_variables(config):
                 ida_typeinf.apply_cdecl(None, ea, declaration)
 
 
+def note_symbols(results, base):
+    """What IDA's PDB plugin looks for in the database: the image base, and the ID the right PDB has. See pe.h in the SDK."""
+    node = ida_netnode.netnode('$ PE header', 0, True)
+    node.altset(ida_netnode.BADNODE - 1, base)  # PE_ALT_IMAGEBASE
+    with open(os.path.join(results, 'pdb.tsv'), encoding='utf-8') as f:
+        for line in f:
+            record, name, _ = line.rstrip('\n').split('\t')
+            node.setblob(bytes.fromhex(record), 0, 's')  # RSDS_TAG
+            node.supset(ida_netnode.BADNODE - 8, name)  # PE_SUPSTR_PDBNM
+
+
 def load_file(li, neflags, fmt):
     base, entry, sections, dirs = read_header(li)
     path = ida_nalt.get_input_file_path()
@@ -143,6 +155,7 @@ def load_file(li, neflags, fmt):
             sections = [(name, va, vsize, max(0, min(max(vsize, raw_size), li.size() - va)), va, flags)
                         for name, va, vsize, raw_size, _, flags in sections]
     add_segments(li, base, sections, dirs)
+    note_symbols(results, base)
     if dirs[LOAD_CONFIG][0]:
         name_security_variables(base + dirs[LOAD_CONFIG][0])
     if entry:
