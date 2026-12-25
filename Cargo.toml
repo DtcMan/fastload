@@ -1,6 +1,6 @@
 [package]
 name = "fastload"
-version = "0.1.6"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Fast multithreaded analysis of x64 and x86 PE files, with a loader and plugin for IDA"

@@ -225,7 +225,10 @@ fn x86_program() -> Vec<u8> {
     d[0x1000..0x2000].fill(0xcc);
     let mut put = |at: usize, bytes: &[u8]| d[at..at + bytes.len()].copy_from_slice(bytes);
     // push ebp; mov ebp, esp; mov eax, [ebp+8]; cmp eax, 1; ja 0x1028; jmp [eax*4+0x401020]
-    put(0x1000, &[0x55, 0x8b, 0xec, 0x8b, 0x45, 8, 0x83, 0xf8, 1, 0x77, 0x1d, 0xff, 0x24, 0x85, 0x20, 0x10, 0x40, 0]);
+    put(
+        0x1000,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 8, 0x83, 0xf8, 1, 0x77, 0x1d, 0xff, 0x24, 0x85, 0x20, 0x10, 0x40, 0],
+    );
     put(0x1012, &[0xe8, 0x49, 0, 0, 0, 0xc3]); // case 0: call 0x1060; ret
     put(0x1018, &[0x68, 0, 0x20, 0x40, 0, 0x59, 0xc3]); // case 1: push 0x402000; pop ecx; ret
     put(0x1020, &[0x12, 0x10, 0x40, 0, 0x18, 0x10, 0x40, 0]);
@@ -242,7 +245,7 @@ fn x86_program() -> Vec<u8> {
     let numbers = [-2i32 as u32, 0, 0, 0, -2i32 as u32, 0, 0x40_1078]; // scope table
     put(0x2020, &numbers.map(u32::to_le_bytes).concat());
     put(0x2040, &0x40_1120u32.to_le_bytes());
-    let code = [0x100e, 0x1019, 0x1020, 0x1024, 0x1063, 0x1141].map(|a| a - 0x1000 | 0x3000u16);
+    let code = [0x100e, 0x1019, 0x1020, 0x1024, 0x1063, 0x1141].map(|a| (a - 0x1000) | 0x3000u16);
     put(0x3000, &[0x1000u32.to_le_bytes(), 20u32.to_le_bytes()].concat());
     put(0x3008, &code.map(u16::to_le_bytes).concat());
     put(0x3014, &[0x2000u32.to_le_bytes(), 12u32.to_le_bytes()].concat());
@@ -277,7 +280,9 @@ fn finds_x86_functions() {
                 (0x1140, 0x1146, 0x1140),
             ]
         );
-        for x in [(0x1012, 0x1060, Kind::Call), (0x1018, 0x2000, Kind::Offset), (0x2040, 0x1120, Kind::Pointer)] {
+        for x in
+            [(0x1012, 0x1060, Kind::Call), (0x1018, 0x2000, Kind::Offset), (0x2040, 0x1120, Kind::Pointer)]
+        {
             assert!(a.xrefs.contains(&x), "{x:x?}");
         }
         assert_eq!(strings(&img, &a, &[]), vec![(0x2000, 10, false)]);
@@ -316,10 +321,10 @@ fn rejects_what_is_not_an_x64_or_x86_pe() {
         b"MZ".to_vec(),
         b"just some text, long enough to hold a header ".repeat(20),
         good[..pe + 60].to_vec(),
-        with(60, &u32::MAX.to_le_bytes()),     // header outside the file
+        with(60, &u32::MAX.to_le_bytes()),      // header outside the file
         with(pe + 4, &0xaa64u16.to_le_bytes()), // ARM64
-        with(pe + 4, &0x14cu16.to_le_bytes()), // x86, but with an x64 header
-        with(pe + 6, &u16::MAX.to_le_bytes()), // more sections than the file has room for
+        with(pe + 4, &0x14cu16.to_le_bytes()),  // x86, but with an x64 header
+        with(pe + 6, &u16::MAX.to_le_bytes()),  // more sections than the file has room for
         with(pe + 24 + 24, &u64::MAX.to_le_bytes()), // image base at the end of the address space
         with(pe + 24 + 56, &u32::MAX.to_le_bytes()), // image larger than 2 GB
     ] {
@@ -440,8 +445,8 @@ fn reads_the_pdb_record_of_a_program() {
     fn image(data: &[u8]) -> Image<'_> {
         Image {
             data,
-        bits: 64,
-        base: 0x1_4000_0000,
+            bits: 64,
+            base: 0x1_4000_0000,
             size: 0x100,
             entry: 0,
             dirs: [vec![(0, 0); 6], vec![(0, 56)]].concat(),

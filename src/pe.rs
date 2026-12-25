@@ -49,7 +49,9 @@ impl<'a> Image<'a> {
         };
         let size = rd32(data, opt + 56)?;
         // Windows does not load images above 2 GB. With this, address arithmetic below cannot overflow.
-        if size > i32::MAX as u32 || base.checked_add(size as u64).is_none_or(|end| bits == 32 && end > 1 << 32) {
+        if size > i32::MAX as u32
+            || base.checked_add(size as u64).is_none_or(|end| bits == 32 && end > 1 << 32)
+        {
             return None;
         }
         let (n, opt_size) = (rd16(data, pe + 6)? as usize, rd16(data, pe + 20)? as usize);
@@ -71,7 +73,8 @@ impl<'a> Image<'a> {
                 })
             })
             .collect::<Option<_>>()?;
-        let mut img = Image { data, bits, base, size, entry: rd32(data, opt + 16)?, dirs, secs, memory: false };
+        let mut img =
+            Image { data, bits, base, size, entry: rd32(data, opt + 16)?, dirs, secs, memory: false };
         let (table, len) = img.dir(3);
         let raw = |rva: u32| data.get(rva as usize..).unwrap_or(&[]);
         img.memory = if bits == 64 {

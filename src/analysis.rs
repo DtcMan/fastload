@@ -184,7 +184,9 @@ impl Ctx<'_> {
                     }
                     FlowControl::IndirectBranch => {
                         if ins.op0_kind() == OpKind::Register
-                            || img.bits == 32 && ins.memory_index_scale() == 4 && ins.memory_index() != Register::None
+                            || img.bits == 32
+                                && ins.memory_index_scale() == 4
+                                && ins.memory_index() != Register::None
                         {
                             out.ijmps.push(ip);
                         }
@@ -248,7 +250,9 @@ impl Ctx<'_> {
     fn returns_address(&self, rva: u32) -> bool {
         let mut code = self.img.decoder(rva).into_iter().take(16);
         code.next().is_some_and(|i| i.op0_register() == Register::RAX)
-            && code.find(|i| i.flow_control() != FlowControl::Next).is_some_and(|i| i.mnemonic() == Mnemonic::Ret)
+            && code
+                .find(|i| i.flow_control() != FlowControl::Next)
+                .is_some_and(|i| i.mnemonic() == Mnemonic::Ret)
     }
 
     /// The instructions that run before the one at `jmp`, last one first.
@@ -625,7 +629,9 @@ pub fn analyze(img: &Image) -> Analysis {
                     .filter(|r| {
                         !cx.used.get(r.0)
                             && !(labels.get(r.1) || inside.get(r.1) || data.get(r.1) || pointed.get(r.1))
-                            && !(sure && (x86::in_scope_table(img, r.0) || img.exec(r.0) && !cx.is_clear_start(r.1)))
+                            && !(sure
+                                && (x86::in_scope_table(img, r.0)
+                                    || img.exec(r.0) && !cx.is_clear_start(r.1)))
                             && cx.is_function(r.1)
                     })
                     .map(|r| r.1)
@@ -723,7 +729,9 @@ pub fn analyze(img: &Image) -> Analysis {
     }
     lap("function ranges", funcs.len());
     all.xrefs.extend(tables_of_code.iter().map(|&(a, t)| (a, t, Kind::Pointer)));
-    all.xrefs.par_extend(rel.par_iter().filter(|r| img.bits == 64 || !cx.used.get(r.0)).map(|&(a, t)| (a, t, Kind::Pointer)));
+    all.xrefs.par_extend(
+        rel.par_iter().filter(|r| img.bits == 64 || !cx.used.get(r.0)).map(|&(a, t)| (a, t, Kind::Pointer)),
+    );
     all.xrefs.par_sort_unstable();
     all.xrefs.dedup();
     tables.sort_unstable();

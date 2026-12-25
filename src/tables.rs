@@ -469,7 +469,8 @@ pub fn rtti(img: &Image, rel: &[(u32, u32)]) -> Vec<(u32, String)> {
     let width = img.width();
     // Relative to the image base on x64, full pointers on x86.
     let link = |d: &[u8], o| if img.bits == 64 { rd32(d, o) } else { img.pointer(d, o) };
-    let class = |td: u32| cstr(img, td.wrapping_add(2 * width)).filter(|n| n.starts_with(".?A") && n.len() > 5);
+    let class =
+        |td: u32| cstr(img, td.wrapping_add(2 * width)).filter(|n| n.starts_with(".?A") && n.len() > 5);
     let mut v: Vec<(u32, String)> = rel
         .par_iter()
         .flat_map_iter(|&(at, col)| {

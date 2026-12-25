@@ -45,10 +45,8 @@ fn text_with(img: &Image, rva: u32, next: u32, query: &str) -> Option<String> {
         n = n.min((next - rva) as usize);
     }
     let wide = d.as_chunks().0.iter().take(1 << 12).map(|&c| u16::from_le_bytes(c)).take_while(|&c| ok(c));
-    let texts = [
-        String::from_utf8_lossy(&d[..n]).into_owned(),
-        String::from_utf16_lossy(&wide.collect::<Vec<_>>()),
-    ];
+    let texts =
+        [String::from_utf8_lossy(&d[..n]).into_owned(), String::from_utf16_lossy(&wide.collect::<Vec<_>>())];
     texts.into_iter().find(|text| text.to_lowercase().contains(query))
 }
 
@@ -163,7 +161,8 @@ pub fn find(img: &Image, dir: &str, kind: &str, query: &str) -> Res<Vec<(u32, St
                         let hit = match value {
                             Some(n) => (0..i.op_count()).any(|k| match i.op_kind(k) {
                                 OpKind::Memory => {
-                                    (i.memory_displacement64() ^ n) & mask == 0 && (n != 0 || i.memory_displ_size() != 0)
+                                    (i.memory_displacement64() ^ n) & mask == 0
+                                        && (n != 0 || i.memory_displ_size() != 0)
                                 }
                                 OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::Register => false,
                                 OpKind::Immediate8

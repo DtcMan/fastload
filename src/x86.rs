@@ -70,7 +70,9 @@ fn cpp_handlers(img: &Image, info: u32) -> Option<Vec<u32>> {
     for i in 0..rd32(d, 12)?.min(65536) as usize {
         let Some(catches) = img.pointer(tries, 20 * i + 16) else { break };
         for k in 0..rd32(tries, 20 * i + 12)?.min(1024) as usize {
-            let Some(block) = img.pointer(img.at(catches), 16 * k + 12).filter(|&t| img.exec(t)) else { continue };
+            let Some(block) = img.pointer(img.at(catches), 16 * k + 12).filter(|&t| img.exec(t)) else {
+                continue;
+            };
             out.push(block);
             out.extend(after_catch(img, block));
         }
@@ -91,9 +93,12 @@ fn scopes(img: &Image, at: u32) -> Option<Vec<u32>> {
         let o = first + 12 * i;
         let (Some(outer), Some(filter)) = (rd32(d, o), rd32(d, o + 4)) else { break };
         let handler = img.pointer(d, o + 8).filter(|&h| img.exec(h));
-        let filter = if filter == 0 { Some(None) } else { img.pointer(d, o + 4).filter(|&f| img.exec(f)).map(Some) };
+        let filter =
+            if filter == 0 { Some(None) } else { img.pointer(d, o + 4).filter(|&f| img.exec(f)).map(Some) };
         // The first block is never inside another one.
-        let (true, Some(h), Some(f)) = (outer == last || (outer as usize) < i, handler, filter) else { break };
+        let (true, Some(h), Some(f)) = (outer == last || (outer as usize) < i, handler, filter) else {
+            break;
+        };
         out.push(h);
         out.extend(f);
     }
@@ -130,9 +135,10 @@ pub fn all_cpp_handlers(img: &Image) -> Vec<u32> {
         .par_iter()
         .flat_map(|s| {
             let d = img.at(s.va).as_chunks::<4>().0;
-            d.par_iter().enumerate().filter(|(_, b)| b[3] & 0x1f == 0x19 && b[2] == 0x93).flat_map_iter(
-                |(i, _)| cpp_handlers(img, s.va + 4 * i as u32).unwrap_or_default(),
-            )
+            d.par_iter()
+                .enumerate()
+                .filter(|(_, b)| b[3] & 0x1f == 0x19 && b[2] == 0x93)
+                .flat_map_iter(|(i, _)| cpp_handlers(img, s.va + 4 * i as u32).unwrap_or_default())
         })
         .collect()
 }
@@ -172,9 +178,8 @@ impl Ctx<'_> {
         begins
             || matches!(before, [_, _, _, _, 0xc3 | 0xcc | 0x90, ..] | [_, _, 0xc2, _, 0, ..] | [0xe9, ..])
             || matches!(before, [_, _, _, 0xeb, _, ..])
-            || (rva.saturating_sub(15)..rva).any(|h| {
-                self.heads.get(h) && img.decoder(h).decode().next_ip() == img.base + rva as u64
-            })
+            || (rva.saturating_sub(15)..rva)
+                .any(|h| self.heads.get(h) && img.decoder(h).decode().next_ip() == img.base + rva as u64)
     }
 
     /// Whether the code that `rva` leads to is what a compiler makes. Data between the code often decodes too, but soon
@@ -192,9 +197,38 @@ impl Ctx<'_> {
                 }
                 let odd = matches!(
                     i.mnemonic(),
-                    Aaa | Aad | Aam | Aas | Arpl | Bound | Cli | Cmc | Daa | Das | Enter | Hlt | In | Insb | Insd | Insw
-                        | Into | Iret | Iretd | Lds | Les | Loop | Loope | Loopne | Out | Outsb | Outsd | Outsw | Popa
-                        | Popad | Retf | Salc | Sti
+                    Aaa | Aad
+                        | Aam
+                        | Aas
+                        | Arpl
+                        | Bound
+                        | Cli
+                        | Cmc
+                        | Daa
+                        | Das
+                        | Enter
+                        | Hlt
+                        | In
+                        | Insb
+                        | Insd
+                        | Insw
+                        | Into
+                        | Iret
+                        | Iretd
+                        | Lds
+                        | Les
+                        | Loop
+                        | Loope
+                        | Loopne
+                        | Out
+                        | Outsb
+                        | Outsd
+                        | Outsw
+                        | Popa
+                        | Popad
+                        | Retf
+                        | Salc
+                        | Sti
                 );
                 let fixed = i.memory_displ_size() == 4
                     && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)
@@ -203,7 +237,9 @@ impl Ctx<'_> {
                     && i.memory_displacement32() >> 16 != 0x7ffe; // shared with the kernel, at the same place in all programs
                 let is_address = || match &self.relocated {
                     Some(r) => r.get(ip + dec.get_constant_offsets(&i).displacement_offset() as u32),
-                    None => img.rva(i.memory_displacement32() as u64).is_some_and(|a| img.section(a).is_some()),
+                    None => {
+                        img.rva(i.memory_displacement32() as u64).is_some_and(|a| img.section(a).is_some())
+                    }
                 };
                 if i.is_invalid() || odd || fixed && !is_address() {
                     return false;
@@ -241,7 +277,8 @@ impl Ctx<'_> {
     /// The instructions from `rva` on, up to the first that does not simply continue. A function calls its `__finally`
     /// block a few instructions behind the place that the scope table names.
     pub fn first_steps(&self, rva: u32) -> impl Iterator<Item = u32> {
-        let code = self.img.decoder(rva).into_iter().take(6).take_while(|i| i.flow_control() == FlowControl::Next);
+        let code =
+            self.img.decoder(rva).into_iter().take(6).take_while(|i| i.flow_control() == FlowControl::Next);
         code.map(|i| (i.next_ip() - self.img.base) as u32)
     }
 
@@ -409,7 +446,9 @@ impl Ctx<'_> {
                 let mut out: Vec<Range> = vec![];
                 for (start, end) in self.reach(root, tables, edges) {
                     match out.last_mut() {
-                        Some(last) if start != root && padding(last.end, start) => last.end = last.end.max(end),
+                        Some(last) if start != root && padding(last.end, start) => {
+                            last.end = last.end.max(end)
+                        }
                         _ => out.push(Range { start, end, root }),
                     }
                 }
@@ -426,7 +465,8 @@ impl Ctx<'_> {
         let pieces: Vec<Range> = tails
             .par_iter()
             .flat_map_iter(|r| {
-                let inside = &cuts[cuts.partition_point(|&c| c < r.start)..cuts.partition_point(|&c| c <= r.end)];
+                let inside =
+                    &cuts[cuts.partition_point(|&c| c < r.start)..cuts.partition_point(|&c| c <= r.end)];
                 inside.windows(2).filter_map(|w| {
                     let before = funcs.partition_point(|f| f.start <= w[0]);
                     let start = before.checked_sub(1).map_or(w[0], |i| w[0].max(funcs[i].end));
