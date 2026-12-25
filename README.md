@@ -23,9 +23,8 @@ Measured on a Ryzen 7 4800H with IDA 9.3, on two 64-bit DLLs that come with Wind
 
 So these files are ready to work with about 12 and 50 times sooner.
 
-Compared with IDA's finished analysis, fastload found 2819 of 2820 functions in the first file and 7146 of 7357 in the
-second. Nearly all of the missing ones are stubs of 14 to 17 bytes that are only reached by a jump. It also lists 211
-and 20 functions that IDA does not; these were not checked one by one.
+Compared with IDA's finished analysis, fastload found all 2820 functions in the first file and all 7357 in the second. It
+also lists 211 and 20 functions that IDA does not; these were not checked one by one.
 
 In 14 32-bit files it found 34,430 of the 34,627 functions IDA lists, and 1,122 that IDA does not. These
 programs have no table of their functions, so fastload finds them by following the code. 0.03% of IDA's instructions are

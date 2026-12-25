@@ -206,6 +206,11 @@ impl Ctx<'_> {
         }
     }
 
+    /// Whether `rva` is behind the int3 that fill the space between functions.
+    fn behind_padding(&self, rva: u32) -> bool {
+        self.img.at(rva.saturating_sub(2)).starts_with(&[0xcc, 0xcc]) && !self.flows_into(rva)
+    }
+
     pub fn plausible(&self, rva: u32) -> bool {
         self.flow_end(rva).is_some()
     }
@@ -662,6 +667,19 @@ pub fn analyze(img: &Image) -> Analysis {
             extra.retain(|&t| called.get(t) || !pointed.get(t) || !cases.contains(&t));
             extra.retain(|&t| !labels.get(t)); // a function calls its own `__finally` blocks
             extra.retain(|t| !guesses.contains(t) || !inside.get(*t) && !cx.flows_into(*t));
+        }
+        if img.bits == 64 {
+            // A jump between two functions without an entry. Conditional jumps and tables lead to places inside of one,
+            // which can be behind int3 too, because those also follow the jump of a switch.
+            let (away, stay): (Vec<_>, Vec<_>) = all
+                .xrefs
+                .par_iter()
+                .filter(|x| matches!(x.2, Kind::Jump | Kind::Table) && img.exec(x.1))
+                .filter(|x| cx.range(x.0).is_none() && cx.range(x.1).is_none() && cx.behind_padding(x.1))
+                .map(|x| (x.1, img.decoder(x.0).decode().flow_control()))
+                .partition(|x| x.1 == FlowControl::UnconditionalBranch);
+            let stay: HashSet<u32> = stay.iter().map(|x| x.0).collect();
+            extra.extend(away.iter().map(|x| x.0).filter(|t| !stay.contains(t)));
         }
         extra.par_sort_unstable();
         extra.dedup();

@@ -504,3 +504,24 @@ fn nothing_runs_past_int3() {
     ];
     assert_eq!(cases(&parts), Some(vec![0x1060, 0x1070]));
 }
+#[test]
+fn jump_between_functions_without_exception_entry() {
+    let mut d = vec![0xccu8; 0x100];
+    d[..6].copy_from_slice(&[0x85, 0xc9, 0x74, 0x02, 0xeb, 0x1a]); // test ecx,ecx; je 6; jmp 0x20
+    d[6] = 0xc3;
+    d[0x20..0x23].copy_from_slice(&[0x33, 0xc0, 0xc3]); // xor eax,eax; ret
+    let img = Image {
+        data: &d,
+        bits: 64,
+        base: 0x1_4000_0000,
+        size: 0x100,
+        entry: 0,
+        dirs: vec![],
+        secs: vec![Section { va: 0, vsize: 0x100, raw: 0, rsize: 0x100, exec: true }],
+        memory: false,
+    };
+    assert_eq!(
+        analyze(&img).funcs.iter().map(|f| (f.start, f.end)).collect::<Vec<_>>(),
+        vec![(0, 7), (0x20, 0x23)]
+    );
+}
