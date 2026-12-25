@@ -1,4 +1,4 @@
-"""Checks names from a PDB file and stack frames in IDA, with fastload.exe itself as the program. Needs IDA 9 or newer.
+"""Checks names from a PDB file, stack frames and try blocks in IDA, with fastload.exe itself as the program. Needs IDA 9 or newer.
 
     cargo build --release
     copy target\\release\\fastload.exe ida
@@ -36,8 +36,11 @@ def main(ida):
     import fastload_plugin
     import ida_bytes
     import ida_funcs
+    import ida_ida
     import ida_name
+    import ida_range
     import ida_segment
+    import ida_tryblks
     import idautils
 
     def finish(steps=None):  # without a window, the timer that does the background work never fires
@@ -72,8 +75,11 @@ def main(ida):
     assert not results.pdb
     finish(len(results.start) + 1000)
     assert not named()
-    # Stack frames have the size that the exception table gives. Only functions that just push and subtract are checked.
     finish()
+    # Try blocks are those of the exception table: at least one for every function with a handler.
+    blocks = ida_tryblks.tryblks_t()
+    assert ida_tryblks.get_tryblks(blocks, ida_range.range_t(ida_ida.inf_get_min_ea(), ida_ida.inf_get_max_ea())) > 100
+    # Stack frames have the size that the exception table gives. Only functions that just push and subtract are checked.
     table = ida_segment.get_segm_by_name('.pdata')
     checked = 0
     for entry in range(table.start_ea, table.end_ea - 11, 12):
@@ -86,6 +92,8 @@ def main(ida):
             continue
         size = sum({0: 8, 2: (code >> 4) * 8 + 8, 3: 0}[code & 15] for code in codes)
         f = ida_funcs.get_func(results.base + start)
+        if f.start_ea != results.base + start:  # an exception handler, which IDA adds to the function it belongs to
+            continue
         assert f.frsize + f.frregs == size, (hex(f.start_ea), f.frsize, f.frregs, size)
         checked += 1
     assert checked > 100, checked

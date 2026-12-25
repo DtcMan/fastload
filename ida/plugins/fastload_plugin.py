@@ -17,6 +17,7 @@ import ida_diskio
 import ida_frame
 import ida_funcs
 import ida_hexrays
+import ida_ida
 import ida_idaapi
 import ida_idp
 import ida_kernwin
@@ -38,10 +39,12 @@ EXE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
 MAX_CALLERS = 2000  # created at once; the rest of a very popular address follows in the background
 SLICE = 4096  # bytes given to IDA's analysis at a time
 READY = ord('R')  # netnode tag: functions that are complete, by address
-NAMED, SYMBOLS = 1, 2  # netnode indexes: names were given, the PDB was loaded. Index 0 is how far analyse_all() is.
+# netnode indexes: names were given, the PDB was loaded, try blocks were added. Index 0 is how far analyse_all() is.
+NAMED, SYMBOLS, TRY_BLOCKS = 1, 2, 3
 PROLOGUE = 64  # bytes at the start of a function that show IDA the size of its stack frame
 PDB_WITH_DATA = 3  # tells IDA's PDB plugin to take file and image base from the database. See pdb.hpp in the SDK.
 NAME_FLAGS = ida_name.SN_NOWARN | ida_name.SN_NOCHECK | ida_name.SN_FORCE
+AUTO_QUEUES = [getattr(ida_auto, n) for n in dir(ida_auto) if n.startswith('AU_') and n not in ('AU_NONE', 'AU_FINAL')]
 SIGNATURES = ('vc64_14', 'vc64ucrt', 'vc64seh')
 
 
@@ -95,7 +98,7 @@ class Results:
         if os.path.exists(os.path.join(folder, 'pdb.tsv')):  # not in results of fastload 0.1.4 and older
             with open(os.path.join(folder, 'pdb.tsv'), encoding='utf-8') as f:
                 self.pdb = f.read().rstrip('\n').split('\t')[-1]
-        self.loading = False  # the PDB plugin is at work
+        self.loading = False  # one of IDA's plugins is at work
 
         # Kept in the database: how far work() is, and which functions are complete.
         self.node = ida_netnode.netnode('$ fastload progress', 0, True)
@@ -133,7 +136,7 @@ class Results:
     def pointer(self, ea, target):
         absolute = ida_bytes.get_qword(ea) == target
         head = ida_bytes.get_item_head(ea)
-        if self.pdb and ida_bytes.get_item_size(head) > (8 if absolute else 4):  # an array or struct known from the PDB
+        if ida_bytes.get_item_size(head) > (8 if absolute else 4):  # an array or struct, from the PDB or eh_parse
             ea = head
         elif absolute:
             ida_bytes.create_data(ea, ida_bytes.FF_QWORD | ida_bytes.FF_0OFF, 8, ida_idaapi.BADADDR)
@@ -191,10 +194,7 @@ class Results:
                     pass
             self.stub(main)
             self.renew_frame(root)
-            f = ida_funcs.get_func(self.base + root)
-            for c in chunks[1:]:
-                if f:
-                    ida_funcs.append_func_tail(f, self.base + self.start[c], self.base + self.end[c])
+            self.add_tails(root)
             self.native.append(root)
         for c in chunks:
             for a in range(self.start[c], self.end[c]):
@@ -213,6 +213,11 @@ class Results:
             if hasattr(ida_idp, '_processor_t'):  # since IDA 8.2. Before, only IDA's analysis makes one, not always right.
                 ida_idp.get_ph().create_func_frame(f)
 
+    def add_tails(self, root):
+        f = ida_funcs.get_func(self.base + root)
+        for c in self.tails.get(root, []) if f else []:
+            ida_funcs.append_func_tail(f, self.base + self.start[c], self.base + self.end[c])
+
     def stub_callee(self, op):
         if op.type in (ida_ua.o_near, ida_ua.o_far):
             t = self.chunk(op.addr - self.base)
@@ -223,6 +228,12 @@ class Results:
         """Everything to create in the background, most useful first."""
         if not self.node.altval(0):  # otherwise it was all created before the database was saved
             yield from self.create()
+        if not self.node.altval(TRY_BLOCKS):
+            for root in self.tails:  # try blocks can be in one part and their handlers in another
+                yield self.add_tails(root)
+            yield self.add_try_blocks()
+            yield from self.exception_table()
+            self.node.altset(TRY_BLOCKS, 1)
         yield from self.analyse_all()
 
     def create(self):
@@ -245,7 +256,6 @@ class Results:
                 for s, u in zip(starts, used):
                     if u == want:
                         yield ida_funcs.apply_idasgn_to(sig, self.base + s, False)
-        yield from self.exception_table()
 
     def load_pdb(self):
         """Names, types and local variables, by IDA's own PDB plugin."""
@@ -267,6 +277,28 @@ class Results:
                     ida_bytes.del_items(ea, ida_bytes.DELIT_SIMPLE, size)
                     ida_typeinf.apply_tinfo(ea, t, ida_typeinf.TINFO_DEFINITE)
             yield
+
+    def add_try_blocks(self):
+        """Try blocks in the listing and C++ catch blocks in pseudocode, by IDA's own plugins eh_parse and eh34."""
+        if not ida_netnode.netnode('$ PE header', 0, True).valobj():  # they read it. fastload 0.1.5 and older did not write it.
+            return
+        flags = ida_ida.inf_get_af()
+        self.loading = True
+        ida_kernwin.show_wait_box('HIDECANCEL\nFastload: adding try blocks')  # minutes in a program of hundreds of MB
+        try:
+            ida_loader.load_and_run_plugin('eh_parse', 0)
+            # eh34 (since IDA 9.0) starts when IDA reports the end of its analysis. That is at once with nothing in its
+            # queues, which analyse_all() does not need, and without the final pass, which makes code of everything left.
+            for queue in AUTO_QUEUES:
+                ida_auto.auto_unmark(ida_ida.inf_get_min_ea(), ida_ida.inf_get_max_ea(), queue)
+            ida_ida.inf_set_af(flags & ~ida_ida.AF_FINAL)
+            was = ida_auto.enable_auto(True)
+            ida_auto.auto_wait()
+            ida_auto.enable_auto(was)
+        finally:
+            ida_ida.inf_set_af(flags)
+            ida_kernwin.hide_wait_box()
+            self.loading = False
 
     def add_imports(self):
         """Name the imports and fill IDA's Imports window. Names the user gave are kept."""
@@ -332,9 +364,11 @@ class Results:
             entry = ida_bytes.get_bytes(ea, 12)
             if not entry or entry[:4] == b'\0\0\0\0':
                 return
+            known = ida_bytes.get_item_size(ea) == 12  # eh_parse made it a struct
             for k, rva in enumerate(struct.unpack('<3I', entry)):
-                ida_bytes.create_data(ea + 4 * k, ida_bytes.FF_DWORD, 4, ida_idaapi.BADADDR)
-                ida_xref.add_dref(ea + 4 * k, self.base + rva, ida_xref.dr_O | ida_xref.XREF_USER)
+                if not known:
+                    ida_bytes.create_data(ea + 4 * k, ida_bytes.FF_DWORD, 4, ida_idaapi.BADADDR)
+                ida_xref.add_dref(ea if known else ea + 4 * k, self.base + rva, ida_xref.dr_O | ida_xref.XREF_USER)
             yield
 
     def analyse_all(self):
