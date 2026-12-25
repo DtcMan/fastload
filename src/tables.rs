@@ -76,7 +76,8 @@ pub fn eh_uint(d: &[u8], o: &mut usize) -> Option<u32> {
     Some(v)
 }
 
-/// Cleanup, catch and filter handlers named by one function's exception data. None if the data is of another kind.
+/// Cleanup, catch and filter handlers named by one function's exception data, and the places in the function where
+/// execution goes on after them. None if the data is of another kind.
 fn handlers(img: &Image, data: u32, start: u32, end: u32) -> Option<Vec<(u32, u32)>> {
     let d = img.at(data);
     let first = rd32(d, 0)?;
@@ -94,14 +95,14 @@ fn handlers(img: &Image, data: u32, start: u32, end: u32) -> Option<Vec<(u32, u3
                             && e <= end
                             && (h <= 1 || img.exec(h))
                             && (t == 0 || img.exec(t)))
-                        .then_some((data + 12 + 16 * i as u32, h))
+                        .then_some([(data + 12 + 16 * i as u32, h), (data + 16 + 16 * i as u32, t)])
                     })
                     .collect::<Option<Vec<_>>>()
             })
             .flatten()
     };
     if let Some(v) = scopes() {
-        return Some(v.into_iter().filter(|h| h.1 > 1).collect());
+        return Some(v.into_iter().flatten().filter(|h| h.1 > 1).collect());
     }
     let info = img.at(first);
     let mut out = vec![];
@@ -175,11 +176,13 @@ fn handlers(img: &Image, data: u32, start: u32, end: u32) -> Option<Vec<(u32, u3
                     out.push((at + p as u32, rd32(c, p)?));
                     p += 4;
                     for _ in 0..(h >> 4 & 3) {
-                        if h & 8 != 0 {
+                        let at = at + p as u32;
+                        out.push(if h & 8 != 0 {
                             p += 4;
+                            (at, rd32(c, p - 4)?)
                         } else {
-                            eh_uint(c, &mut p)?;
-                        }
+                            (at, start.checked_add(eh_uint(c, &mut p)?)?)
+                        });
                     }
                 }
             }
@@ -204,7 +207,7 @@ pub fn guard_table(img: &Image) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// (location, target) for every handler and split function part named by the exception data.
+/// (location, target) for every handler, place to go on after one, and split function part in the exception data.
 pub fn eh_functions(img: &Image) -> Vec<(u32, u32)> {
     let (rva, size) = img.dir(3);
     let d = img.at(rva);

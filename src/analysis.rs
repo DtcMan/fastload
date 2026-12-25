@@ -182,6 +182,13 @@ impl Ctx<'_> {
         None
     }
 
+    /// Whether the code at `rva` returns an address right after loading it, as `catch` blocks do to say where to go on.
+    fn returns_address(&self, rva: u32) -> bool {
+        let mut code = self.img.decoder(rva).into_iter().take(16);
+        code.next().is_some_and(|i| i.op0_register() == Register::RAX)
+            && code.find(|i| i.flow_control() != FlowControl::Next).is_some_and(|i| i.mnemonic() == Mnemonic::Ret)
+    }
+
     /// Recognise `jmp reg` through a table of offsets: target = base + table[index].
     /// Returns the table, its targets, and the entry width if the table size is a guess, else 0.
     fn jump_table(&self, jmp: u32) -> Option<(u32, Vec<u32>, usize)> {
@@ -394,6 +401,7 @@ pub fn analyze(img: &Image) -> Analysis {
     // A relocated pointer to code outside every known function is a leaf function (vtable slot, callback).
     extra.par_extend(rel.par_iter().map(|r| r.1).filter(|&t| img.exec(t) && cx.range(t).is_none()));
     let mut frontier: Vec<u32> = ranges.iter().map(|r| r.start).collect();
+    frontier.extend(tables_of_code.iter().map(|x| x.1));
     frontier.append(&mut extra.clone());
     let (mut all, mut tables, mut unresolved) = (Out::default(), vec![], vec![]);
     let mut funcs;
@@ -450,6 +458,11 @@ pub fn analyze(img: &Image) -> Analysis {
                 .collect();
             frontier.extend(taken.iter().copied().filter(|&t| !heads.get(t)));
             extra.extend(taken);
+            frontier.par_extend(o.xrefs.par_iter().filter_map(|x| {
+                let (from, to) = (cx.range(x.0)?, cx.range(x.1)?);
+                (x.2 == Kind::Offset && from.root != to.root && !heads.get(x.1) && cx.returns_address(x.0))
+                    .then_some(x.1)
+            }));
             frontier.par_sort_unstable();
             frontier.dedup();
             all = all.join(o);
