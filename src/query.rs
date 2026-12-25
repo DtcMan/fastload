@@ -1,5 +1,5 @@
 //! Queries over a finished analysis: whole-program search, and matching functions between two builds.
-use crate::{Res, pe::Image};
+use crate::{Res, pe::Image, tables::imports};
 use iced_x86::{FlowControl, Formatter, NasmFormatter, OpKind};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -35,8 +35,89 @@ fn number(q: &str) -> Option<u64> {
     Some(if neg { n.wrapping_neg() } else { n })
 }
 
-/// Sorted addresses matching `query`; kind is bytes, value (immediate or displacement) or text (disassembly).
-pub fn find(img: &Image, dir: &str, kind: &str, query: &str) -> Res<Vec<u32>> {
+/// The text at `rva`, if `query` (in lower case) is part of it. It ends at the first byte that cannot be text, or, if
+/// that is not a terminator, at `next`: some languages store strings right behind each other.
+fn text_with(img: &Image, rva: u32, next: u32, query: &str) -> Option<String> {
+    let d = img.at(rva);
+    let ok = |c: u16| c >= 0x20 && c != 0x7f || matches!(c, 9 | 10 | 13);
+    let mut n = d.iter().take(1 << 16).take_while(|&&c| ok(c as u16)).count();
+    if d.get(n) != Some(&0) {
+        n = n.min((next - rva) as usize);
+    }
+    let wide = d.as_chunks().0.iter().take(1 << 12).map(|&c| u16::from_le_bytes(c)).take_while(|&c| ok(c));
+    let texts = [
+        String::from_utf8_lossy(&d[..n]).into_owned(),
+        String::from_utf16_lossy(&wide.collect::<Vec<_>>()),
+    ];
+    texts.into_iter().find(|text| text.to_lowercase().contains(query))
+}
+
+/// Every place that uses a string or import with `query` in its text or `module!name`, and that text or name.
+/// Jumps to an import and pointers to a string are followed one step further, to the places that use them.
+fn uses(img: &Image, dir: &str, kind: &str, query: &str) -> Res<Vec<(u32, String)>> {
+    let (to, from) = (load(dir, "xref_to.bin")?, load(dir, "xref_from.bin")?);
+    let (funcs, heads) = (load(dir, "funcs.bin")?, load(dir, "heads.bin")?);
+    let is_code = |a: u32| heads.get((a / 32) as usize).is_some_and(|w| w >> (a % 32) & 1 != 0);
+    let query = query.to_lowercase();
+    if query.is_empty() {
+        return Err("nothing to search for".into());
+    }
+    let found: Vec<(u32, String)> = if kind == "import" {
+        imports(img)
+            .into_iter()
+            .map(|(at, module, _, name)| (at, format!("{module}!{name}")))
+            .filter(|x| x.1.to_lowercase().contains(&query))
+            .collect()
+    } else {
+        to.par_chunk_by(|a, b| a == b)
+            .filter(|t| !is_code(t[0]))
+            .filter_map(|t| {
+                let next = to.get(to.partition_point(|&a| a <= t[0])).copied().unwrap_or(u32::MAX);
+                Some((t[0], text_with(img, t[0], next, &query)?))
+            })
+            .collect()
+    };
+    let users = |a: u32| {
+        let lo = to.partition_point(|&t| t < a);
+        to[lo..].iter().zip(from.get(lo..).unwrap_or(&[])).take_while(move |x| *x.0 == a).map(|x| *x.1)
+    };
+    let is_start = |a: u32| {
+        let f = funcs.as_chunks::<3>().0;
+        f.binary_search_by_key(&a, |f| f[0]).is_ok_and(|i| f[i][2] == a)
+    };
+    let mut hits = vec![];
+    for (at, text) in found {
+        // One line per hit, also for programs that count these two as line ends.
+        let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+        let text: String = text.chars().take(200).map(|c| if breaks(c) { ' ' } else { c }).collect();
+        for user in users(at) {
+            hits.push((user, text.clone()));
+            let step = if is_code(user) {
+                is_start(user) && img.decoder(user).decode().flow_control() == FlowControl::IndirectBranch
+            } else {
+                kind == "string"
+            };
+            if step {
+                hits.extend(users(user).map(|u| (u, text.clone())));
+            }
+            if hits.len() > MAX_HITS {
+                return Ok(hits);
+            }
+        }
+    }
+    Ok(hits)
+}
+
+/// Sorted addresses matching `query`; kind is bytes, value (immediate or displacement), text (disassembly), or
+/// string or import, whose hits come with the string or import that is used there.
+pub fn find(img: &Image, dir: &str, kind: &str, query: &str) -> Res<Vec<(u32, String)>> {
+    if matches!(kind, "string" | "import") {
+        let mut hits = uses(img, dir, kind, query)?;
+        hits.sort_unstable();
+        hits.dedup();
+        hits.truncate(MAX_HITS);
+        return Ok(hits);
+    }
     let mut hits: Vec<u32> = if kind == "bytes" {
         let p = pattern(query).ok_or("bad byte pattern")?;
         img.secs
@@ -57,7 +138,7 @@ pub fn find(img: &Image, dir: &str, kind: &str, query: &str) -> Res<Vec<u32>> {
         } else if kind == "text" {
             None
         } else {
-            return Err("kind must be bytes, value or text".into());
+            return Err("kind must be bytes, value, text, string or import".into());
         };
         let needle = query.to_ascii_lowercase();
         load(dir, "heads.bin")?
@@ -107,7 +188,7 @@ pub fn find(img: &Image, dir: &str, kind: &str, query: &str) -> Res<Vec<u32>> {
     };
     hits.par_sort_unstable();
     hits.truncate(MAX_HITS);
-    Ok(hits)
+    Ok(hits.into_iter().map(|a| (a, String::new())).collect())
 }
 
 struct Func {

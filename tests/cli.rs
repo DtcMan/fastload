@@ -39,10 +39,26 @@ fn analyzes_searches_and_matches() {
     assert!(!lines(&fastload(&["find", &dll, out, "bytes", "48 8b ??"])).is_empty());
     assert!(!lines(&fastload(&["find", &dll, out, "value", "0x20"])).is_empty());
 
+    // Uses of an import, also through a jump to it, come with its name.
+    let uses = lines(&fastload(&["find", &dll, out, "import", "NTDLL.dll!"]));
+    assert!(!uses.is_empty());
+    assert!(uses.iter().all(|l| l.contains("\tntdll.dll!")), "{uses:?}");
+
     // A file matched with itself pairs every function with itself.
     let pairs = lines(&fastload(&["match", &dll, out, &dll, out]));
     assert!(!pairs.is_empty());
     assert!(pairs.iter().map(|l| l.split('\t').collect::<Vec<_>>()).all(|p| p[0] == p[1]));
+}
+
+/// Rust stores strings without a terminator, right behind each other.
+#[test]
+fn finds_uses_of_a_string() {
+    let (dir, exe) = (folder("string"), env!("CARGO_BIN_EXE_fastload"));
+    let out = dir.to_str().unwrap();
+    lines(&fastload(&[exe, out]));
+    let uses = lines(&fastload(&["find", exe, out, "string", "NOTHING to search"]));
+    assert!(!uses.is_empty());
+    assert!(uses.iter().all(|l| l.ends_with("\tnothing to search for")), "{uses:?}");
 }
 
 #[test]
@@ -58,7 +74,7 @@ fn bad_input_is_an_error_not_a_crash() {
         std::fs::write(dir.join("junk").join(f), [0xff; 120]).unwrap();
     }
     let [missing, empty, text, cut, junk, out] = ["missing", "empty", "text", "cut", "junk", "out"].map(path);
-    let bad: [&[&str]; 9] = [
+    let bad: [&[&str]; 10] = [
         &[],
         &[&missing, &out],
         &[&empty, &out],
@@ -68,6 +84,7 @@ fn bad_input_is_an_error_not_a_crash() {
         &["find", &dll, &junk, "bytes", "zz"],
         &["find", &dll, &junk, "value", "zz"],
         &["find", &dll, &junk, "colour", "red"],
+        &["find", &dll, &junk, "string", ""],
     ];
     for args in bad {
         let o = fastload(args);
@@ -75,6 +92,11 @@ fn bad_input_is_an_error_not_a_crash() {
         assert!(!o.stderr.is_empty());
     }
     lines(&fastload(&["match", &dll, &junk, &dll, &junk]));
+    for f in ["xref_to.bin", "xref_from.bin"] {
+        std::fs::write(dir.join("junk").join(f), [0xff; 120]).unwrap();
+    }
+    lines(&fastload(&["find", &dll, &junk, "string", "a"]));
+    lines(&fastload(&["find", &dll, &junk, "import", "a"]));
 }
 
 /// A raw memory dump has every section at its address. It gives the same results as the file it was loaded from.

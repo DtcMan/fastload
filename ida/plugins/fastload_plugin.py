@@ -418,14 +418,14 @@ class Results:
 
     def tool(self, *args):
         """Run fastload.exe; its output as rows of columns."""
-        r = subprocess.run([EXE, *args], capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        r = subprocess.run([EXE, *args], capture_output=True, text=True, encoding='utf-8', creationflags=subprocess.CREATE_NO_WINDOW)
         if r.returncode:
             raise RuntimeError(r.stderr.strip())
         return [line.split('\t') for line in r.stdout.splitlines()]
 
     def find(self, kind, query):
         rows = self.tool('find', ida_nalt.get_input_file_path(), self.dir, kind, query)
-        return [self.base + int(row[0], 16) for row in rows]
+        return [(self.base + int(row[0], 16), ''.join(row[1:])) for row in rows]
 
     def export_names(self):
         """Save function names given by a person or by symbols, for use in another build."""
@@ -514,24 +514,27 @@ class database_hooks_t(ida_kernwin.UI_Hooks):
 
 class hits_t(ida_kernwin.Choose):
     def __init__(self, results, title, hits):
-        super().__init__(title, [['Address', 18], ['Function', 30], ['Instruction', 60]])
+        columns = [['Address', 18], ['Function', 30], ['Instruction', 60]]
+        if any(used for _, used in hits):
+            columns.append(['Uses', 60])
+        super().__init__(title, columns)
         self.results, self.hits = results, hits
 
     def OnGetSize(self):
         return len(self.hits)
 
     def OnGetLine(self, n):
-        ea, r = self.hits[n], self.results
+        (ea, used), r = self.hits[n], self.results
         i = r.chunk(ea - r.base)
         func = ''
         if i is not None:
             f = r.base + r.root[i]
             func = ida_name.get_name(f) or f'sub_{f:X}'
         text = ida_lines.generate_disasm_line(ea, ida_lines.GENDSM_FORCE_CODE) or ''
-        return [f'{ea:X}', func, ida_lines.tag_remove(text)]
+        return [f'{ea:X}', func, ida_lines.tag_remove(text), used][:len(self.cols)]
 
     def OnSelectLine(self, n):
-        ida_kernwin.jumpto(self.hits[n])
+        ida_kernwin.jumpto(self.hits[n][0])
         return (ida_kernwin.Choose.NOTHING_CHANGED,)
 
 
@@ -563,6 +566,8 @@ class fastload_plugmod_t(ida_idaapi.plugmod_t):
             ('fastload:bytes', 'find bytes...', lambda: self.search('bytes', 'Bytes, ?? matches anything')),
             ('fastload:value', 'find number in code...', lambda: self.search('value', 'Number, for example 0x1234')),
             ('fastload:text', 'find instruction text...', lambda: self.search('text', 'Part of an instruction (Intel syntax)')),
+            ('fastload:string', 'find uses of a string...', lambda: self.search('string', 'Part of a string')),
+            ('fastload:import', 'find uses of an import...', lambda: self.search('import', 'Part of a name, or of module!name')),
             ('fastload:export', 'export names for another build', self.export),
             ('fastload:carry', 'carry names over from another build...', self.carry),
         )

@@ -22,7 +22,7 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "usage:
   fastload <pe> <outdir>
-  fastload find <pe> <outdir> bytes|value|text <query>
+  fastload find <pe> <outdir> bytes|value|text|string|import <query>
   fastload match <old pe> <old outdir> <new pe> <new outdir>";
 
 fn write(dir: &Path, name: &str, f: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>) -> Res<()> {
@@ -130,8 +130,8 @@ fn run() -> Res<()> {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["find", pe, dir, kind, query] => {
             let map = open(pe)?;
-            for hit in query::find(&image(&map)?, dir, kind, query)? {
-                writeln!(out, "{hit:x}")?;
+            for (hit, used) in query::find(&image(&map)?, dir, kind, query)? {
+                writeln!(out, "{hit:x}{}{used}", if used.is_empty() { "" } else { "\t" })?;
             }
         }
         ["match", old, old_dir, new, new_dir] => {

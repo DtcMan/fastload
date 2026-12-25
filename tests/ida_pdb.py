@@ -1,4 +1,4 @@
-"""Checks names from a PDB file, stack frames and try blocks in IDA, with fastload.exe itself as the program. Needs IDA 9 or newer.
+"""Checks names from a PDB file, stack frames, try blocks and search in IDA, with fastload.exe itself as the program. Needs IDA 9 or newer.
 
     cargo build --release
     copy target\\release\\fastload.exe ida
@@ -28,7 +28,7 @@ def main(ida):
     with open(path, 'rb') as f:
         data = f.read()
     other = os.path.join(folder, 'other.exe')
-    at = data.index(b'RSDS') + 4
+    at = data.rindex(b'RSDS', 0, data.rindex(b'fastload.pdb')) + 4
     with open(other, 'wb') as f:
         f.write(data[:at] + bytes(16) + data[at + 16:])
 
@@ -59,6 +59,11 @@ def main(ida):
     for s, r in zip(results.start, results.root):  # the PDB does not cost any function, except stubs that IDA knows by name
         ea = results.base + s
         assert s != r or ida_funcs.get_func(ea) or ida_name.get_name(ea).startswith('_guard_'), hex(ea)
+
+    # Search for uses of a string gives the function and the string.
+    hits = results.find('string', 'nothing to search')
+    lines = [fastload_plugin.hits_t(results, '', hits).OnGetLine(i) for i in range(len(hits))]
+    assert lines and all('fastload' in line[1] and line[3] == 'nothing to search for' for line in lines), lines
 
     # Closing in the middle and going on later does not load it again: names the user gave stay.
     renamed = next(iter(names))
