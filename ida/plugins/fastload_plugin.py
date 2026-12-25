@@ -145,8 +145,9 @@ class Results:
             ida_bytes.create_data(ea, unit | ida_bytes.FF_0OFF, width, ida_idaapi.BADADDR)
         else:  # image-relative, as in exception and guard tables
             ida_bytes.create_data(ea, ida_bytes.FF_DWORD, 4, ida_idaapi.BADADDR)
-        # IDA only adds this itself during auto-analysis.
-        ida_xref.add_dref(ea, target, ida_xref.dr_O | ida_xref.XREF_USER)
+        # IDA only adds this itself during auto-analysis. It shows a message box if there is no item, as when others overlap.
+        if ida_bytes.is_head(ida_bytes.get_flags(ea)):
+            ida_xref.add_dref(ea, target, ida_xref.dr_O | ida_xref.XREF_USER)
 
     def pointers_to(self, rva):
         """Function pointers in data; references from code appear by themselves once that code exists."""
@@ -550,7 +551,7 @@ class hits_t(ida_kernwin.Choose):
         if i is not None:
             f = r.base + r.root[i]
             func = ida_name.get_name(f) or f'sub_{f:X}'
-        text = ida_lines.generate_disasm_line(ea, ida_lines.GENDSM_FORCE_CODE) or ''
+        text = ida_lines.generate_disasm_line(ea, ida_lines.GENDSM_FORCE_CODE if r.head(ea - r.base) else 0) or ''
         return [f'{ea:X}', func, ida_lines.tag_remove(text), used][:len(self.cols)]
 
     def OnSelectLine(self, n):

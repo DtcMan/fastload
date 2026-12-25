@@ -177,13 +177,64 @@ impl Ctx<'_> {
             })
     }
 
+    /// Whether the code that `rva` leads to is what a compiler makes. Data between the code often decodes too, but soon
+    /// has an instruction that programs do not use, or an address that is none.
+    fn looks_compiled(&self, rva: u32) -> bool {
+        use Mnemonic::*;
+        let (img, mut seen, mut todo) = (self.img, HashSet::new(), vec![rva]);
+        while let Some(at) = todo.pop() {
+            let mut dec = img.decoder(at);
+            while seen.len() < 256 && dec.can_decode() {
+                let i = dec.decode();
+                let ip = (i.ip() - img.base) as u32;
+                if self.heads.get(ip) || !seen.insert(ip) {
+                    break;
+                }
+                let odd = matches!(
+                    i.mnemonic(),
+                    Aaa | Aad | Aam | Aas | Arpl | Bound | Cli | Cmc | Daa | Das | Enter | Hlt | In | Insb | Insd | Insw
+                        | Into | Iret | Iretd | Lds | Les | Loop | Loope | Loopne | Out | Outsb | Outsd | Outsw | Popa
+                        | Popad | Retf | Salc | Sti
+                );
+                let fixed = i.memory_displ_size() == 4
+                    && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)
+                    && (i.memory_base(), i.memory_index()) == (Register::None, Register::None)
+                    && !matches!(i.segment_prefix(), Register::FS | Register::GS)
+                    && i.memory_displacement32() >> 16 != 0x7ffe; // shared with the kernel, at the same place in all programs
+                let is_address = || match &self.relocated {
+                    Some(r) => r.get(ip + dec.get_constant_offsets(&i).displacement_offset() as u32),
+                    None => img.rva(i.memory_displacement32() as u64).is_some_and(|a| img.section(a).is_some()),
+                };
+                if i.is_invalid() || odd || fixed && !is_address() {
+                    return false;
+                }
+                if i.is_jcc_short_or_near() || i.is_jmp_short_or_near() || i.is_call_near() {
+                    let to = i.near_branch_target().wrapping_sub(img.base) as u32;
+                    if !img.exec(to) {
+                        return false;
+                    }
+                    if !i.is_call_near() {
+                        todo.push(to);
+                    }
+                }
+                if ends_flow(&i) || i.code() == Code::Int3 {
+                    break;
+                }
+            }
+        }
+        true
+    }
+
     /// Whether a pointer in data to `rva` points to a function, and not to a place inside one or to data.
     pub fn is_function(&self, rva: u32) -> bool {
         self.img.exec(rva)
             && if self.heads.get(rva) {
                 !self.flows_into(rva)
             } else {
-                self.looks_like_start(rva) && self.plausible(rva) && text_at(self.img, rva).is_none()
+                self.looks_like_start(rva)
+                    && self.plausible(rva)
+                    && text_at(self.img, rva).is_none()
+                    && self.looks_compiled(rva)
             }
     }
 
@@ -211,6 +262,7 @@ impl Ctx<'_> {
                 && text_at(img, at).is_none()
                 && self.looks_like_start(at)
                 && let Some(e) = self.flow_end(at)
+                && self.looks_compiled(at)
             {
                 found.push(at);
                 end = e;

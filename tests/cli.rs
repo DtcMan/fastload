@@ -46,6 +46,7 @@ fn analyzes(name: &str, system: &str, bytes: &str) {
 
     // Uses of an import, also through a jump to it, come with its name.
     let uses = lines(&fastload(&["find", &dll, out, "import", "NTDLL.dll!"]));
+    assert_eq!(uses, lines(&fastload(&["find", &dll, out, "import", "ntdll!"])));
     assert!(!uses.is_empty());
     assert!(uses.iter().all(|l| l.contains("\tntdll.dll!")), "{uses:?}");
 

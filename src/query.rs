@@ -66,7 +66,10 @@ fn uses(img: &Image, dir: &str, kind: &str, query: &str) -> Res<Vec<(u32, String
         imports(img)
             .into_iter()
             .map(|(at, module, _, name)| (at, format!("{module}!{name}")))
-            .filter(|x| x.1.to_lowercase().contains(&query))
+            .filter(|x| {
+                let full = x.1.to_lowercase();
+                full.contains(&query) || full.replace(".dll!", "!").contains(&query)
+            })
             .collect()
     } else {
         to.par_chunk_by(|a, b| a == b)

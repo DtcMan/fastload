@@ -498,6 +498,12 @@ pub fn analyze(img: &Image) -> Analysis {
     let mut edges = x86::Edges::new();
     let of_x86 = || Bits::new(if img.bits == 32 { img.size } else { 0 });
     let (labels, inside, data, pointed, called) = (of_x86(), of_x86(), of_x86(), of_x86(), of_x86());
+    if img.bits == 32 {
+        // The guard table can be in the code section. Its entries have up to 5 bytes in practice.
+        tables_of_code.iter().flat_map(|x| x.0..x.0 + 5).for_each(|a| {
+            data.set(a);
+        });
+    }
     let mut guesses: HashSet<u32> = HashSet::new();
     if img.bits == 32 {
         x86::all_cpp_handlers(img).iter().for_each(|&t| {
