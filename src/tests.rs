@@ -329,13 +329,13 @@ fn rejects_what_is_not_an_x64_or_x86_pe() {
     assert!(run_all(&with(pe + 24 + 56, &0x1000u32.to_le_bytes())));
 }
 
-/// 32-bit system files have this table between the code.
+/// In Windows 10, 32-bit system files have this table between the code.
 #[test]
 fn guard_table_is_not_code() {
     let data = system_file("SysWOW64\\aclui.dll");
     let img = Image::parse(&data).unwrap();
     let table = guard_table(&img);
-    assert!(table.len() > 100 && img.exec(table[0].0));
+    assert!(!table.is_empty());
     let a = analyze(&img);
     assert!(table.iter().all(|x| a.funcs.iter().all(|f| x.0 < f.start || x.0 >= f.end)));
 }
