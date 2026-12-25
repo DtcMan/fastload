@@ -34,12 +34,13 @@ their address, size and name, but no finished stack frame.
 
 | IDA | |
 | --- | --- |
+| 9.4 and 9.5 | Should work, not tested. Every IDA function it uses was compared with 9.3 in the published SDK: some are deprecated, none are gone. |
 | 9.3 | Tested. |
 | 7.5 to 9.2 | Should work, not tested. The IDA functions it uses were looked up in the published IDAPython sources for 7.5, 7.7, 8.4 and 9.1. |
 | 7.4 and older | Does not work: the plugin interface it uses was added in 7.5. |
 | IDA Free | Does not work: it has no IDAPython. |
 
-- Windows only, with IDAPython on Python 3.8 or newer.
+- Windows only, with IDAPython on Python 3.8 or newer. IDA 9.5 itself needs 3.11 or newer.
 - x64 exe, dll and sys files only. Everything else opens in IDA as usual.
 - Before IDA 9.0, use `ida64.exe`. In `ida.exe` fastload stays out of the way.
 - Pseudocode (F5) needs a Hex-Rays decompiler license, as always.

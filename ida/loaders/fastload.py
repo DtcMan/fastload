@@ -51,9 +51,18 @@ def read_header(li):
     return base, entry, sections, dirs + [(0, 0)] * (16 - len(dirs))
 
 
+def is_compressed(filename):
+    """IDA 9.5 unpacks zstd files by itself, but fastload.exe reads the file on disk."""
+    try:
+        with open(filename, 'rb') as f:
+            return f.read(4) == b'\x28\xb5\x2f\xfd'
+    except OSError:
+        return False
+
+
 def accept_file(li, filename):
     # Before IDA 9.0, ida.exe has 32-bit addresses and leaves x64 files to ida64.exe.
-    if ida_idaapi.BADADDR != 0xFFFFFFFFFFFFFFFF or not read_header(li):
+    if ida_idaapi.BADADDR != 0xFFFFFFFFFFFFFFFF or not read_header(li) or is_compressed(filename):
         return 0
     return {'format': FORMAT, 'processor': 'metapc', 'options': 1 | ida_loader.ACCEPT_FIRST}
 
