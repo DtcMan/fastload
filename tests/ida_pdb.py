@@ -1,4 +1,4 @@
-"""Checks that names from a PDB file arrive in IDA, with fastload.exe itself as the program. Needs IDA 9 or newer.
+"""Checks names from a PDB file and stack frames in IDA, with fastload.exe itself as the program. Needs IDA 9 or newer.
 
     cargo build --release
     copy target\\release\\fastload.exe ida
@@ -6,6 +6,7 @@
 """
 import os
 import shutil
+import struct
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -33,9 +34,10 @@ def main(ida):
 
     assert idapro.open_database(path, False) == 0
     import fastload_plugin
+    import ida_bytes
     import ida_funcs
     import ida_name
-    import ida_nalt
+    import ida_segment
     import idautils
 
     def finish(steps=None):  # without a window, the timer that does the background work never fires
@@ -70,6 +72,23 @@ def main(ida):
     assert not results.pdb
     finish(len(results.start) + 1000)
     assert not named()
+    # Stack frames have the size that the exception table gives. Only functions that just push and subtract are checked.
+    finish()
+    table = ida_segment.get_segm_by_name('.pdata')
+    checked = 0
+    for entry in range(table.start_ea, table.end_ea - 11, 12):
+        start, _, unwind = struct.unpack('<3I', ida_bytes.get_bytes(entry, 12))
+        if not start:
+            break
+        flags, _, count, _ = ida_bytes.get_bytes(results.base + unwind, 4)
+        codes = ida_bytes.get_bytes(results.base + unwind + 4, 2 * count)[1::2] if count else b''
+        if flags & 0x20 or any(code & 15 not in (0, 2, 3) for code in codes):  # part of another function, or more complex
+            continue
+        size = sum({0: 8, 2: (code >> 4) * 8 + 8, 3: 0}[code & 15] for code in codes)
+        f = ida_funcs.get_func(results.base + start)
+        assert f.frsize + f.frregs == size, (hex(f.start_ea), f.frsize, f.frregs, size)
+        checked += 1
+    assert checked > 100, checked
     idapro.close_database(False)
     print('ok')
 

@@ -18,6 +18,7 @@ import ida_frame
 import ida_funcs
 import ida_hexrays
 import ida_idaapi
+import ida_idp
 import ida_kernwin
 import ida_lines
 import ida_loader
@@ -189,7 +190,7 @@ class Results:
                 for _ in self.body(c):
                     pass
             self.stub(main)
-            self.forget_frame(root)
+            self.renew_frame(root)
             f = ida_funcs.get_func(self.base + root)
             for c in chunks[1:]:
                 if f:
@@ -201,14 +202,16 @@ class Results:
                     self.stub_callee(self.insn.ops[0])
         self.callers(root)
 
-    def forget_frame(self, rva):
-        """The stack frame dates from before the function had code. IDA's analysis makes a new one if there is none.
+    def renew_frame(self, rva):
+        """The stack frame dates from before the function had code: make a new one.
 
         Deleting and adding the function would do it too, but closes its pseudocode window and loses the user's edits.
         """
         f = ida_funcs.get_func(self.base + rva)
         if f and not self.pdb:
             ida_frame.del_frame(f)
+            if hasattr(ida_idp, '_processor_t'):  # since IDA 8.2. Before, only IDA's analysis makes one, not always right.
+                ida_idp.get_ph().create_func_frame(f)
 
     def stub_callee(self, op):
         if op.type in (ida_ua.o_near, ida_ua.o_far):
@@ -346,7 +349,7 @@ class Results:
             if not self.node.altval(self.start[i], READY):
                 if is_main:
                     self.stub(i)
-                    self.forget_frame(self.start[i])
+                    self.renew_frame(self.start[i])
                 for ea in range(s, e, SLICE):
                     self.analyse(ea, min(ea + SLICE, e))
                     yield

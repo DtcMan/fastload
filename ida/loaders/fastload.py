@@ -121,9 +121,19 @@ def name_security_variables(config):
                 ida_typeinf.apply_cdecl(None, ea, declaration)
 
 
-def note_symbols(results, base):
-    """What IDA's PDB plugin looks for in the database: the image base, and the ID the right PDB has. See pe.h in the SDK."""
+def note_header(li, results, base, dirs):
+    """What IDA's own PE loader leaves in the database for other parts of IDA. See pe.h in the SDK.
+
+    The header leads to the exception table, which IDA uses for the size of stack frames.
+    The image base and the ID of the right PDB are for the PDB plugin.
+    """
     node = ida_netnode.netnode('$ PE header', 0, True)
+    li.seek(60)
+    li.seek(struct.unpack('<I', li.read(4))[0])
+    d = li.read(136)
+    # In the layout of a 32-bit header: the four stack and heap sizes are cut to 32 bits.
+    sizes = [size & 0xFFFFFFFF for size in struct.unpack_from('<4Q', d, 96)]
+    node.set(d[:96] + struct.pack('<4I', *sizes) + d[128:] + b''.join(struct.pack('<II', *entry) for entry in dirs))
     node.altset(ida_netnode.BADNODE - 1, base)  # PE_ALT_IMAGEBASE
     with open(os.path.join(results, 'pdb.tsv'), encoding='utf-8') as f:
         for line in f:
@@ -155,7 +165,7 @@ def load_file(li, neflags, fmt):
             sections = [(name, va, vsize, max(0, min(max(vsize, raw_size), li.size() - va)), va, flags)
                         for name, va, vsize, raw_size, _, flags in sections]
     add_segments(li, base, sections, dirs)
-    note_symbols(results, base)
+    note_header(li, results, base, dirs)
     if dirs[LOAD_CONFIG][0]:
         name_security_variables(base + dirs[LOAD_CONFIG][0])
     if entry:
