@@ -52,17 +52,19 @@ their address, size and name, but no finished stack frame.
 
 ## Install
 
-Get the zip from the releases page, or build it yourself (see below). Copy `fastload.exe` and the folders `loaders` and
-`plugins` into your IDA user folder, which is normally:
+1. Get the zip from the releases page and unpack it, or build it yourself (see below).
+2. Open your IDA user folder. Normally you can paste this into the address bar of Explorer. If you have set the
+   `IDAUSR` environment variable, use that folder instead.
 
-```
-%APPDATA%\Hex-Rays\IDA Pro
-```
+   ```
+   %APPDATA%\Hex-Rays\IDA Pro
+   ```
 
-If you have set the `IDAUSR` environment variable, use that folder instead.
+3. Copy `fastload.exe` and the folders `loaders` and `plugins` into it. `fastload.exe` has to be next to the two
+   folders, not inside one of them.
+4. Restart IDA.
 
-Then open a file as usual. "Fastload x64 PE" or "Fastload x86 PE" is now first in the list of formats. Pick IDA's own
-"Portable executable" to open a file without fastload. To uninstall, delete `fastload.exe`, `loaders\fastload.py` and
+To update, replace the same files. To uninstall, delete `fastload.exe`, `loaders\fastload.py` and
 `plugins\fastload_plugin.py`.
 
 To try it without installing, set `IDADIR` to your IDA folder and drop a file on `fastload-ida.cmd`:
@@ -71,29 +73,75 @@ To try it without installing, set `IDADIR` to your IDA folder and drop a file on
 setx IDADIR "C:\Program Files\IDA Professional 9.3"
 ```
 
-The results are written to a folder next to the file, `name.exe.fastload`, so the file has to be somewhere you can
-write to. Keep that folder as long as you use the database.
+## Open a file
 
-## In IDA
+1. Put the exe, dll or sys file in a folder you can write to, such as one on your desktop. Not `Program Files` or
+   `System32`.
+2. Open it in IDA. In the list of formats, "Fastload x64 PE" or "Fastload x86 PE" is first. Select it and press OK. To
+   open a file without fastload, pick IDA's own "Portable executable" instead.
+3. When the Output window says `[fastload] ready`, you can start. The rest is filled in while IDA is idle, and
+   `[fastload] finished` shows when that is done.
 
-The Search menu has seven more entries:
+You do not have to wait for the end: go to a function, and it is completed first. IDA itself works as usual, for example
+`G` to go to an address or name, `X` for the places that use something, `N` to rename and `F5` for pseudocode.
 
-- **find bytes**: `48 8B ?? 05`, where `??` matches anything
-- **find number in code**: a constant or offset, such as `0x1234`
-- **find instruction text**: part of an instruction, such as `cpuid`
-- **find uses of a string**: every place that refers to a string with this text in it
-- **find uses of an import**: every place that uses an import, such as `CreateFile` or `kernel32!CreateFileW`
-- **export names for another build**, **carry names over from another build**: open the old version and export its names,
-  then open the new version and choose the old file. Functions are paired when their code is the same apart from
-  addresses, or when paired functions call them at the same place. Names you already gave are kept.
+Save the database as usual, and open the saved database next time. fastload keeps its results in a folder next to the
+file, `name.exe.fastload`. Keep the file and that folder where they are as long as you use the database: the searches
+need both.
+
+## Search
+
+These are in the Search menu, and each name starts with "Fastload:". They search the whole program, also the parts IDA
+has not finished yet. The hits open in a list; double-click one to go there.
+
+| Entry | What to type | Good to know |
+| --- | --- | --- |
+| **find uses of a string** | part of the text: `connection failed` | Finds the code that uses the text, not only the text. Capital letters do not matter. |
+| **find uses of an import** | part of the name: `CreateFile`, or with the module: `kernel32!CreateFileW` | `ntdll!` finds the uses of everything from that module. Windows' own files often import from modules named `api-ms-win-...`, so leave out the module there. |
+| **find number in code** | `0x1234`, `4660` or `-1` | Finds constants and offsets. Without `0x` it is a decimal number, and `1234h` does not work. |
+| **find bytes** | `48 8B ?? 05` | A space between the bytes, `??` matches any byte. |
+| **find instruction text** | part of an instruction: `cpuid`, `xor eax, eax`, `[rcx+0x18]` | Written a bit differently than in IDA: a space after the comma, `0x18` instead of `18h`, and no `ptr`. |
+
+To find out where a program shows a message, for example, use **find uses of a string** with a part of that message, and
+press `F5` at one of the hits.
+
+## Carry names over to a new version
+
+When a program is updated, you do not have to name its functions again:
+
+1. Keep the old and the new version in different folders if their files have the same name.
+2. Open the database of the old version and choose Search > **export names for another build**. It has to be a database
+   that was made with fastload.
+3. Open the new version with fastload and choose Search > **carry names over from another build**.
+4. Select the exe or dll of the old version. Not its database, and not the `.fastload` folder.
+
+The Output window shows how many names were carried over. Functions are paired when their code is the same apart from
+addresses, or when paired functions call them at the same place, so functions that were changed can be left out. Names
+you already gave in the new version are kept. Only function names are carried over, not comments, types or variables.
 
 ## Symbols (PDB files)
 
-If the program's PDB file is next to it, or still where the program was built, its function names, types and local
-variables are loaded on their own. Only the PDB of exactly that build is used, and nothing is downloaded. IDA's own PDB
-plugin does the loading, and IDA does not respond during that time: about 19 seconds for a PDB of 90 MB.
+A PDB file has the real names of a program's functions, its types and its local variables. Most programs are published
+without one.
 
-For Microsoft's own files, or a PDB somewhere else, use File > Load file > PDB file.
+- If the PDB is next to the program, or still where the program was built, it is loaded on its own. Put it there before
+  you open the program for the first time.
+- For a PDB somewhere else, and for Microsoft's own files, use File > Load file > PDB file. fastload downloads nothing.
+
+Only the PDB of exactly that build is loaded on its own. IDA's own PDB plugin does the loading, and IDA does not respond
+during that time: about 19 seconds for a PDB of 90 MB.
+
+## If something does not work
+
+| What you see | What to do |
+| --- | --- |
+| "Fastload x64 PE" is not in the list of formats | Check that `loaders\fastload.py` is in the IDA user folder, and that the file is an x64 or x86 program. Before IDA 9.0, use `ida64.exe` for x64. |
+| `cannot run ...fastload.exe` in the Output window | `fastload.exe` is missing. It has to be next to the folders `loaders` and `plugins`. |
+| The file does not load, and the Output window says access is denied | Copy the file to a folder you can write to. |
+| No "Fastload:" entries in the Search menu | The database was made without fastload, or the file or its `.fastload` folder was moved. Move it back, or open the exe or dll again as a new database. |
+| `bad number` or `bad byte pattern` | See the table under Search for how to write it. |
+| `names.tsv` not found when carrying names over | Export the names in the database of the old version first. |
+| An old database does not have what a new fastload version adds | Open the exe or dll again as a new database. |
 
 ## Without IDA
 
@@ -102,6 +150,17 @@ fastload <pe> <outdir>
 fastload find <pe> <outdir> bytes|value|text|string|import <query>
 fastload match <old pe> <old outdir> <new pe> <new outdir>
 ```
+
+The first command analyses a program and writes the results to a folder. The other two need those results. For example:
+
+```
+fastload C:\files\program.exe C:\files\results
+fastload find C:\files\program.exe C:\files\results import CreateFile
+```
+
+`find` prints the address of each hit, and `match` the old and the new address of each function it paired and how it was
+paired. All addresses are in hex and relative to the image base: add that, often `0x140000000` or `0x180000000`, to get
+the address in IDA. In IDA, the results are in the `.fastload` folder next to the file, and `find` works on that too.
 
 The `.bin` files are little-endian 32-bit numbers. All addresses are relative to the image base.
 
