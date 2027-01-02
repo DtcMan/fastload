@@ -23,7 +23,7 @@ FORMATS = {64: 'Fastload x64 PE', 32: 'Fastload x86 PE'}  # the plugin looks for
 EXE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'fastload.exe')
 
 EXECUTE, READ, WRITE = 0x20000000, 0x40000000, 0x80000000  # section characteristics
-IMPORT_TABLE, LOAD_CONFIG = 12, 10  # data directories
+IMPORT_TABLE, LOAD_CONFIG, RELOCATIONS = 12, 10, 5  # data directories
 
 
 def read_header(li):
@@ -152,6 +152,36 @@ def note_header(li, results, bits, base, dirs):
             record, name, _ = line.rstrip('\n').split('\t')
             node.setblob(bytes.fromhex(record), 0, 's')  # RSDS_TAG
             node.supset(ida_netnode.BADNODE - 8, name)  # PE_SUPSTR_PDBNM
+
+
+def move_segm(frm, to, sz, fileformatname):
+    """IDA calls this when it has moved the segments. On 0, it stops there and leaves the database unusable.
+
+    For a rebase, `frm` is BADADDR and `to` the distance. The image base is still the old one, IDA sets it afterwards.
+    """
+    if frm & ida_idaapi.BADADDR != ida_idaapi.BADADDR:  # it arrives as -1
+        print('[fastload] pointers are only corrected when the whole program is rebased')
+        return 1
+    node = ida_netnode.netnode('$ PE header', 0, True)
+    base = ida_nalt.get_imagebase() + to & ida_idaapi.BADADDR
+    node.altset(ida_netnode.BADNODE - 1, base)
+    header = node.valobj() or bytes(256)  # fastload 0.1.5 and older did not write it
+    table = ida_bytes.get_bytes(base + struct.unpack_from('<I', header, 120 + 8 * RELOCATIONS)[0],
+                                struct.unpack_from('<I', header, 124 + 8 * RELOCATIONS)[0]) or b''
+    at = 0
+    while at + 8 <= len(table):
+        page, size = struct.unpack_from('<II', table, at)
+        if size < 8:
+            break
+        for i in range(at + 8, min(at + size, len(table)) - 1, 2):
+            entry, = struct.unpack_from('<H', table, i)
+            ea = base + page + (entry & 0xFFF)
+            if entry >> 12 == 10 and ida_bytes.is_loaded(ea):  # IMAGE_REL_BASED_DIR64
+                ida_bytes.put_qword(ea, ida_bytes.get_qword(ea) + to & 0xFFFFFFFFFFFFFFFF)
+            elif entry >> 12 == 3 and ida_bytes.is_loaded(ea):  # IMAGE_REL_BASED_HIGHLOW
+                ida_bytes.put_dword(ea, ida_bytes.get_dword(ea) + to & 0xFFFFFFFF)
+        at += size
+    return 1
 
 
 def load_file(li, neflags, fmt):

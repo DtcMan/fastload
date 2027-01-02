@@ -74,12 +74,12 @@ def find_import_module():
 class Results:
     """The analyzer's output, and creating things in the database from it.
 
-    Addresses named `rva` are relative to the image base.
+    Addresses named `rva` are relative to the image base. Only these are kept over a `yield`: the user can rebase the
+    program at any time.
     """
 
     def __init__(self, folder, bits):
         self.bits = bits
-        self.base = ida_nalt.get_imagebase()
         self.dir = folder
         self.insn = ida_ua.insn_t()
 
@@ -101,6 +101,7 @@ class Results:
             with open(os.path.join(folder, 'pdb.tsv'), encoding='utf-8') as f:
                 self.pdb = f.read().rstrip('\n').split('\t')[-1]
         self.loading = False  # one of IDA's plugins is at work
+        self.rebasing = False  # from the dialog on: functions completed right before a rebase can lose their stack frame
 
         # Kept in the database: how far work() is, and which functions are complete.
         self.node = ida_netnode.netnode('$ fastload progress', 0, True)
@@ -111,6 +112,10 @@ class Results:
         self.todo = self.work()
         self.pos = 0  # items of `todo` created
         self.analysed = 0  # ranges fully analysed
+
+    @property
+    def base(self):
+        return ida_nalt.get_imagebase()
 
     def chunk(self, rva):
         """Index of the function range holding `rva`."""
@@ -282,7 +287,8 @@ class Results:
         finally:
             self.loading = False
         # Where an instruction had already made a single value, an array or struct only got its type, not its size.
-        for ea, _ in list(idautils.Names()):
+        for rva in [ea - self.base for ea, _ in idautils.Names()]:
+            ea = self.base + rva
             t = ida_typeinf.tinfo_t()
             if not ida_bytes.is_code(ida_bytes.get_flags(ea)) and ida_nalt.get_tinfo(t, ea):
                 size = t.get_size()
@@ -383,7 +389,8 @@ class Results:
         seg = ida_segment.get_segm_by_name('.pdata')
         if not seg:
             return
-        for ea in range(seg.start_ea, seg.end_ea - 11, 12):
+        for at in range(seg.start_ea - self.base, seg.end_ea - self.base - 11, 12):
+            ea = self.base + at
             entry = ida_bytes.get_bytes(ea, 12)
             if not entry or entry[:4] == b'\0\0\0\0':
                 return
@@ -403,15 +410,15 @@ class Results:
             if i and self.start[i] == self.start[i - 1]:  # the same part, for another function that shares it
                 continue
             yield from self.body(i)
-            s, e = self.base + self.start[i], self.base + self.end[i]
+            s, e = self.start[i], self.end[i]
             is_main = self.start[i] == self.root[i]
             if not self.node.altval(self.start[i], READY):
                 if is_main:
                     self.stub(i)
                     self.remove_tails(self.start[i])  # with them, IDA takes up to ten times longer
                     self.renew_frame(self.start[i])
-                for ea in range(s, e, SLICE):
-                    self.analyse(ea, min(ea + SLICE, e))
+                for rva in range(s, e, SLICE):
+                    self.analyse(self.base + rva, self.base + min(rva + SLICE, e))
                     yield
                 if is_main:
                     self.add_tails(self.start[i])
@@ -525,6 +532,13 @@ class visit_hooks_t(ida_kernwin.UI_Hooks):
         # Only noted here: a pseudocode window can be in the middle of using the function that a visit recreates.
         self.results.here = ea
 
+    def preprocess_action(self, name):
+        self.results.rebasing = name == 'RebaseProgram'
+        return 0
+
+    def postprocess_action(self):
+        self.results.rebasing = False
+
 
 class database_hooks_t(ida_kernwin.UI_Hooks):
     def __init__(self, plugmod):
@@ -547,23 +561,23 @@ class hits_t(ida_kernwin.Choose):
         if any(used for _, used in hits):
             columns.append(['Uses', 60])
         super().__init__(title, columns)
-        self.results, self.hits = results, hits
+        self.results, self.hits = results, [(ea - results.base, used) for ea, used in hits]  # right after a rebase too
 
     def OnGetSize(self):
         return len(self.hits)
 
     def OnGetLine(self, n):
-        (ea, used), r = self.hits[n], self.results
-        i = r.chunk(ea - r.base)
+        (rva, used), r = self.hits[n], self.results
+        ea, i = r.base + rva, r.chunk(rva)
         func = ''
         if i is not None:
             f = r.base + r.root[i]
             func = ida_name.get_name(f) or f'sub_{f:X}'
-        text = ida_lines.generate_disasm_line(ea, ida_lines.GENDSM_FORCE_CODE if r.head(ea - r.base) else 0) or ''
+        text = ida_lines.generate_disasm_line(ea, ida_lines.GENDSM_FORCE_CODE if r.head(rva) else 0) or ''
         return [f'{ea:X}', func, ida_lines.tag_remove(text), used][:len(self.cols)]
 
     def OnSelectLine(self, n):
-        ida_kernwin.jumpto(self.hits[n][0])
+        ida_kernwin.jumpto(self.results.base + self.hits[n][0])
         return (ida_kernwin.Choose.NOTHING_CHANGED,)
 
 
@@ -639,13 +653,15 @@ class fastload_plugmod_t(ida_idaapi.plugmod_t):
     def tick(self):
         if not self.results:
             return -1  # closed: stops the timer. unregister_timer() can deadlock when a script closes the database.
-        if self.results.loading or self.decompiler and self.decompiler.busy():  # IDA runs timers meanwhile
+        r = self.results
+        if r.loading or r.rebasing or self.decompiler and self.decompiler.busy():  # IDA runs timers meanwhile
+            return 50
+        if r.start and not ida_segment.getseg(r.base + r.start[0]):  # a script rebases: only the segments have moved yet
             return 50
         if not self.finished:
             # IDA's window turns it on at some point after start; it would compete for this thread.
             # Yours to switch on once finished.
             ida_auto.enable_auto(False)
-        r = self.results
         if r.here is not None:
             ea, r.here = r.here, None
             r.visit(ea)

@@ -201,6 +201,9 @@ The IDA part has three tests of its own, which need IDA 9 or newer with a licens
 - IDA does not respond while try blocks are added. That takes under a second for most files, and about two minutes for a
   program of 200 MB.
 - Compressed PDB files (MSFZ) are not recognized.
+- Edit > Segments > Rebase program works at any time. A script that rebases should wait for `[fastload] finished`, or a
+  few functions can lose their stack frame. Do not move a single segment: pointers to it, and what fastload does and
+  finds there, keep the old address.
 - Damaged files give an error or partial results. A file built on purpose to waste time or memory still can.
 
 ## License

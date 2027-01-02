@@ -1,4 +1,6 @@
-"""Checks a 32-bit DLL of Windows in IDA after loading it with fastload. Needs IDA 9 or newer.
+"""Checks a 32-bit DLL of Windows in IDA after loading it with fastload, and rebasing with a 64-bit one too.
+
+Needs IDA 9 or newer.
 
     cargo build --release
     copy target\\release\\fastload.exe ida
@@ -60,8 +62,40 @@ def main(ida):
 
     blocks = ida_tryblks.tryblks_t()
     assert ida_tryblks.get_tryblks(blocks, ida_range.range_t(ida_ida.inf_get_min_ea(), ida_ida.inf_get_max_ea())) > 50
+
+    check_rebase()
+    idapro.close_database(False)
+
+    path = shutil.copy(os.path.join(os.environ['SystemRoot'], 'System32', 'userenv.dll'), os.path.join(folder, 'x64.dll'))
+    assert idapro.open_database(path, False) == 0
+    for _ in fastload_plugin.open_results().work():
+        pass
+    check_rebase()
     idapro.close_database(False)
     print('ok')
+
+
+def check_rebase():
+    """After a rebase, everything is at its new address, and pointers in data and code point there."""
+    import fastload_plugin
+    import ida_bytes
+    import ida_ida
+    import ida_nalt
+    import ida_segment
+    import idautils
+
+    read = ida_bytes.get_qword if ida_ida.inf_is_64bit() else ida_bytes.get_dword
+    base, delta, functions = ida_nalt.get_imagebase(), 0x10000000, list(idautils.Functions())
+    references = [(x.frm, x.to) for ea in functions for x in idautils.XrefsTo(ea)]
+    pointers = [(a, b) for a, b in references if read(a) == b]
+    assert len(pointers) > 50, len(pointers)
+    hits = fastload_plugin.open_results().find('import', 'Reg')
+    assert ida_segment.rebase_program(delta, ida_segment.MSF_FIXONCE) == ida_segment.MOVE_SEGM_OK
+    assert ida_nalt.get_imagebase() == base + delta
+    assert list(idautils.Functions()) == [ea + delta for ea in functions]
+    assert [(x.frm, x.to) for ea in functions for x in idautils.XrefsTo(ea + delta)] == [(a + delta, b + delta) for a, b in references]
+    assert all(read(a + delta) == b + delta for a, b in pointers)
+    assert hits and fastload_plugin.open_results().find('import', 'Reg') == [(ea + delta, used) for ea, used in hits]
 
 
 if __name__ == '__main__':
