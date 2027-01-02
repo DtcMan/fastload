@@ -27,6 +27,7 @@ def main(ida):
     import fastload_plugin
     import ida_bytes
     import ida_funcs
+    import ida_hexrays
     import ida_ida
     import ida_loader
     import ida_nalt
@@ -68,8 +69,17 @@ def main(ida):
 
     path = shutil.copy(os.path.join(os.environ['SystemRoot'], 'System32', 'userenv.dll'), os.path.join(folder, 'x64.dll'))
     assert idapro.open_database(path, False) == 0
-    for _ in fastload_plugin.open_results().work():
+    results = fastload_plugin.open_results()
+    early = []
+    if ida_hexrays.init_hexrays_plugin():  # what the decompiler makes of unfinished functions must not stay
+        early = [i for i in range(100) if results.start[i] == results.root[i] and results.stub(i)]
+        for i in early:
+            ida_hexrays.decompile(results.base + results.start[i])
+    for _ in results.work():
         pass
+    found = [ida_hexrays.decompile(results.base + results.start[i], None, ida_hexrays.DECOMP_NO_CACHE) for i in early]
+    void = [f for f in found if f and f.type.get_rettype().is_void()]
+    assert len(void) * 2 <= len(found), (len(void), len(found))
     check_rebase()
     idapro.close_database(False)
     print('ok')

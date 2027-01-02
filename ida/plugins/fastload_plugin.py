@@ -202,7 +202,7 @@ class Results:
                 for _ in self.body(c):
                     pass
             self.stub(main)
-            self.renew_frame(root)
+            self.forget_placeholder(root)
             self.add_tails(root)
             self.native.append(root)
         for c in chunks:
@@ -211,12 +211,16 @@ class Results:
                     self.stub_callee(self.insn.ops[0])
         self.callers(root)
 
-    def renew_frame(self, rva):
-        """The stack frame dates from before the function had code: make a new one.
+    def forget_placeholder(self, rva):
+        """The stack frame dates from before the function had code: make a new one. The same goes for the type
+        that the decompiler made up, which is "returns nothing" and would stay.
 
         Deleting and adding the function would do it too, but closes its pseudocode window and loses the user's edits.
         """
-        f = ida_funcs.get_func(self.base + rva)
+        ea = self.base + rva
+        if ida_nalt.get_aflags(ea) & ida_nalt.AFL_HR_DETERMINED and not ida_nalt.is_userti(ea):  # not the user's
+            ida_nalt.del_tinfo(ea)
+        f = ida_funcs.get_func(ea)
         if f and not self.pdb:
             ida_frame.del_frame(f)
             if hasattr(ida_idp, '_processor_t'):  # since IDA 8.2. Before, only IDA's analysis makes one, not always right.
@@ -416,7 +420,7 @@ class Results:
                 if is_main:
                     self.stub(i)
                     self.remove_tails(self.start[i])  # with them, IDA takes up to ten times longer
-                    self.renew_frame(self.start[i])
+                    self.forget_placeholder(self.start[i])
                 for rva in range(s, e, SLICE):
                     self.analyse(self.base + rva, self.base + min(rva + SLICE, e))
                     yield
